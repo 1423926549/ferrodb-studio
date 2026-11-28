@@ -1,0 +1,626 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Copy, Edit3, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { api } from '../api/tauri';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { FerroCombobox, type FerroComboboxOption } from './FerroCombobox';
+import type {
+  CapsuleMetrics,
+  ColumnDef,
+  ConnectionConfig,
+  IndexDef,
+} from '../types/ferro';
+
+interface TableDesignerViewProps {
+  tabId: string;
+  conn: ConnectionConfig;
+  database?: string;
+  tableName: string;
+  isNewTable?: boolean;
+  onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
+  onTableCreatedOrAltered: (newTableName: string) => void;
+  onRequestRename?: () => void;
+  onRequestProdConfirm: (ddlSql: string, onConfirm: () => Promise<void>) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+const DEFAULT_TYPES: Record<string, FerroComboboxOption[]> = {
+  sqlite: [
+    { value: 'INTEGER', description: '整型' },
+    { value: 'TEXT', description: '文本' },
+    { value: 'REAL', description: '浮点' },
+    { value: 'NUMERIC', description: '数值' },
+    { value: 'BLOB', description: '二进制' },
+    { value: 'DATETIME', description: '日期时间' },
+    { value: 'BOOLEAN', description: '布尔' },
+  ],
+  mysql: [
+    { value: 'BIGINT', description: '长整型' },
+    { value: 'INT', description: '整型' },
+    { value: 'TINYINT', description: '微整型' },
+    { value: 'SMALLINT', description: '短整型' },
+    { value: 'VARCHAR', description: '变长字符串' },
+    { value: 'CHAR', description: '定长字符串' },
+    { value: 'TEXT', description: '长文本' },
+    { value: 'MEDIUMTEXT', description: '中长文本' },
+    { value: 'DECIMAL', description: '高精度小数' },
+    { value: 'DOUBLE', description: '双精度浮点' },
+    { value: 'FLOAT', description: '单精度浮点' },
+    { value: 'DATETIME', description: '日期时间' },
+    { value: 'TIMESTAMP', description: '时间戳' },
+    { value: 'DATE', description: '日期' },
+    { value: 'JSON', description: 'JSON 对象' },
+    { value: 'BOOLEAN', description: '布尔' },
+    { value: 'BLOB', description: '二进制' },
+  ],
+  postgres: [
+    { value: 'BIGINT', description: '长整型' },
+    { value: 'INT4', description: '整型' },
+    { value: 'SMALLINT', description: '短整型' },
+    { value: 'VARCHAR', description: '变长字符串' },
+    { value: 'TEXT', description: '长文本' },
+    { value: 'NUMERIC', description: '高精度小数' },
+    { value: 'DOUBLE PRECISION', description: '双精度浮点' },
+    { value: 'TIMESTAMPTZ', description: '带时区时间' },
+    { value: 'TIMESTAMP', description: '时间戳' },
+    { value: 'DATE', description: '日期' },
+    { value: 'JSONB', description: '二进制 JSON' },
+    { value: 'JSON', description: 'JSON 对象' },
+    { value: 'UUID', description: 'UUID' },
+    { value: 'BOOL', description: '布尔' },
+    { value: 'BYTEA', description: '二进制' },
+  ],
+  mssql: [
+    { value: 'BIGINT', description: '长整型' },
+    { value: 'INT', description: '整型' },
+    { value: 'SMALLINT', description: '短整型' },
+    { value: 'TINYINT', description: '微整型' },
+    { value: 'NVARCHAR', description: 'Unicode 变长' },
+    { value: 'VARCHAR', description: '变长字符串' },
+    { value: 'NCHAR', description: 'Unicode 定长' },
+    { value: 'TEXT', description: '长文本' },
+    { value: 'DECIMAL', description: '高精度小数' },
+    { value: 'FLOAT', description: '浮点' },
+    { value: 'DATETIME2', description: '日期时间' },
+    { value: 'DATE', description: '日期' },
+    { value: 'BIT', description: '布尔' },
+    { value: 'UNIQUEIDENTIFIER', description: 'UUID' },
+    { value: 'VARBINARY', description: '二进制' },
+  ],
+};
+
+export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
+  tabId,
+  conn,
+  database,
+  tableName,
+  isNewTable = false,
+  onMetricsChange,
+  onTableCreatedOrAltered,
+  onRequestRename,
+  onRequestProdConfirm,
+  onNotify,
+}) => {
+  const [subTab, setSubTab] = useState<'columns' | 'indexes'>('columns');
+  const [editingTableName, setEditingTableName] = useState(
+    isNewTable ? 'new_table' : tableName,
+  );
+  const [origColumns, setOrigColumns] = useState<ColumnDef[]>([]);
+  const [columns, setColumns] = useState<ColumnDef[]>([]);
+  const [origIndexes, setOrigIndexes] = useState<IndexDef[]>([]);
+  const [indexes, setIndexes] = useState<IndexDef[]>([]);
+  const [ddlPreview, setDdlPreview] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [ddlHeight, setDdlHeight] = useState(192);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isNewTable) {
+      setEditingTableName(tableName);
+    }
+  }, [isNewTable, tableName]);
+
+  const loadSchema = useCallback(async () => {
+    if (isNewTable) {
+      setOrigColumns([]);
+      setColumns([]);
+      setOrigIndexes([]);
+      setIndexes([]);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const sch = await api.getTableSchema(conn.id, database, tableName);
+      setOrigColumns(sch.columns);
+      setColumns(sch.columns.map((c) => ({ ...c })));
+      setOrigIndexes(sch.indexes);
+      setIndexes(sch.indexes.map((i) => ({ ...i, columns: [...i.columns] })));
+    } catch (err) {
+      onNotify(`加载表结构失败: ${String(err)}`, true);
+    } finally {
+      setLoading(false);
+    }
+  }, [conn.id, conn.driver, database, tableName, isNewTable, onNotify]);
+
+  useEffect(() => {
+    loadSchema();
+  }, [loadSchema]);
+
+  useEffect(() => {
+    if (isNewTable && columns.length === 0) {
+      setDdlPreview('-- 请先点击右上角「添加字段」定义表结构');
+      return;
+    }
+    let cancelled = false;
+    api
+      .generateDdlPreview({
+        driver: conn.driver,
+        database,
+        tableName: editingTableName || 'new_table',
+        isNewTable,
+        originalColumns: origColumns,
+        desiredColumns: columns,
+        originalIndexes: origIndexes,
+        desiredIndexes: indexes,
+      })
+      .then((sql) => {
+        if (!cancelled) setDdlPreview(sql);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    conn.driver,
+    database,
+    editingTableName,
+    isNewTable,
+    origColumns,
+    columns,
+    origIndexes,
+    indexes,
+  ]);
+
+  useEffect(() => {
+    onMetricsChange(tabId, {
+      rowLabel: `${columns.length} 字段 · ${indexes.length} 索引`,
+      latencyMs: 0,
+      statusText: isNewTable ? `新建表: ${editingTableName}` : `设计: ${tableName}`,
+      pendingCount: 0,
+    });
+  }, [tabId, columns.length, indexes.length, isNewTable, editingTableName, tableName, onMetricsChange]);
+
+  const typeOptions = DEFAULT_TYPES[conn.driver] ?? DEFAULT_TYPES.mysql;
+
+  const updateCol = (idx: number, patch: Partial<ColumnDef>) => {
+    setColumns((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
+  };
+
+  const addColumn = () => {
+    setColumns((prev) => [
+      ...prev,
+      {
+        name: `col_${prev.length + 1}`,
+        dataType: typeOptions[1]?.value ?? 'VARCHAR',
+        length: conn.driver === 'sqlite' ? null : '64',
+        nullable: true,
+        isPrimaryKey: false,
+        defaultValue: null,
+        comment: null,
+      },
+    ]);
+  };
+
+  const addIndex = () => {
+    const firstCol = columns[0]?.name;
+    setIndexes((prev) => [
+      ...prev,
+      {
+        name: `idx_${editingTableName}_${prev.length + 1}`,
+        columns: firstCol ? [firstCol] : [],
+        isUnique: false,
+        method: 'BTREE',
+      },
+    ]);
+  };
+
+  const executeApplyDdl = async () => {
+    const targetTableName = editingTableName.trim();
+    if (isNewTable) {
+      if (!targetTableName) {
+        onNotify('请输入表名', true);
+        return;
+      }
+      if (columns.length === 0) {
+        onNotify('请至少添加一个字段后再创建数据表', true);
+        return;
+      }
+      if (columns.some((c) => !c.name.trim())) {
+        onNotify('存在未填写字段名的列，请补充完整', true);
+        return;
+      }
+    }
+    const trimmedPreview = ddlPreview.trim();
+    if (
+      !trimmedPreview ||
+      trimmedPreview.startsWith('-- 暂无结构变更') ||
+      trimmedPreview.startsWith('-- 请先')
+    ) {
+      onNotify('当前没有检测到需要执行的 DDL 变更');
+      return;
+    }
+    try {
+      await api.applyDdl({
+        connectionId: conn.id,
+        database,
+        ddlSql: ddlPreview,
+      });
+      onNotify(
+        isNewTable
+          ? `数据表 "${targetTableName}" 创建成功`
+          : `DDL 执行成功 (${targetTableName})`,
+      );
+      onTableCreatedOrAltered(targetTableName);
+      if (!isNewTable) await loadSchema();
+    } catch (err) {
+      onNotify(`DDL 执行失败: ${String(err)}`, true);
+    }
+  };
+
+  const handleApplyClick = () => {
+    if (conn.env === 'prod') {
+      onRequestProdConfirm(ddlPreview, executeApplyDdl);
+    } else {
+      executeApplyDdl();
+    }
+  };
+
+  const startDdlResize = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = ddlHeight;
+    const containerH = splitContainerRef.current?.clientHeight ?? 640;
+    const maxH = Math.max(180, containerH - 150);
+
+    const handleMouseMove = (ev: MouseEvent) => {
+      const next = Math.max(96, Math.min(maxH, startH + (startY - ev.clientY)));
+      setDdlHeight(next);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col">
+      {/* Toolbar */}
+      <div
+        className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
+      >
+        <div className="flex items-center gap-2 flex-wrap">
+          {isNewTable && (
+            <label className="flex items-center gap-2 text-xs">
+              <span style={{ color: 'var(--text-secondary)' }}>表名:</span>
+              <input
+                type="text"
+                value={editingTableName}
+                placeholder="请输入表名"
+                onChange={(e) => setEditingTableName(e.target.value)}
+                className="input-ferro font-mono font-semibold w-44"
+              />
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={() => setSubTab('columns')}
+            className={`btn-ferro ${subTab === 'columns' ? 'btn-ferro-accent' : ''}`}
+          >
+            字段结构 ({columns.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('indexes')}
+            className={`btn-ferro ${subTab === 'indexes' ? 'btn-ferro-accent' : ''}`}
+          >
+            索引管理 ({indexes.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {subTab === 'columns' ? (
+            <button type="button" onClick={addColumn} className="btn-ferro">
+              <Plus size={13} />
+              <span>添加字段</span>
+            </button>
+          ) : (
+            <button type="button" onClick={addIndex} className="btn-ferro">
+              <Plus size={13} />
+              <span>新建索引</span>
+            </button>
+          )}
+
+          {!isNewTable && onRequestRename && (
+            <button type="button" onClick={onRequestRename} className="btn-ferro" title="重命名数据表">
+              <Edit3 size={13} />
+              <span>重命名表</span>
+            </button>
+          )}
+
+          {!isNewTable && (
+            <button type="button" onClick={loadSchema} className="btn-ferro">
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+              <span>重新加载</span>
+            </button>
+          )}
+
+          <button type="button" onClick={handleApplyClick} className="btn-ferro btn-ferro-accent">
+            <Play size={13} />
+            <span>{isNewTable ? '创建数据表' : '应用结构变更'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Editor Tables */}
+      <div ref={splitContainerRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {subTab === 'columns' ? (
+          <div className="flex-1 min-h-0 overflow-auto nice-scroll">
+            <table className="ferro-table">
+              <thead>
+                <tr>
+                  <th>字段名</th>
+                  <th>数据类型</th>
+                  <th>长度/精度</th>
+                  <th style={{ width: 92, textAlign: 'center' }}>允许 NULL</th>
+                  <th style={{ width: 72, textAlign: 'center' }}>主键</th>
+                  <th>默认值</th>
+                  <th>注释</th>
+                  <th style={{ width: 56, textAlign: 'center' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {columns.map((col, idx) => (
+                  <tr key={idx}>
+                    <td>
+                      <input
+                        type="text"
+                        value={col.name}
+                        onChange={(e) => updateCol(idx, { name: e.target.value })}
+                        className="input-ferro font-mono w-36 py-1"
+                      />
+                    </td>
+                    <td style={{ overflow: 'visible' }}>
+                      <FerroCombobox
+                        value={col.dataType}
+                        options={typeOptions}
+                        onChange={(val) => updateCol(idx, { dataType: val })}
+                        uppercase
+                        mono
+                        compact
+                        className="w-36"
+                        menuMinWidth={210}
+                        placeholder="选择或输入类型"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={col.length ?? ''}
+                        placeholder="如 128"
+                        onChange={(e) => updateCol(idx, { length: e.target.value || null })}
+                        className="input-ferro font-mono w-24 py-1"
+                      />
+                    </td>
+                    <td className="text-center">
+                      <input
+                        type="checkbox"
+                        checked={col.nullable}
+                        onChange={(e) => updateCol(idx, { nullable: e.target.checked })}
+                        className="cursor-pointer"
+                      />
+                    </td>
+                    <td className="text-center">
+                      <input
+                        type="checkbox"
+                        checked={col.isPrimaryKey}
+                        onChange={(e) => updateCol(idx, { isPrimaryKey: e.target.checked })}
+                        className="cursor-pointer"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={col.defaultValue ?? ''}
+                        placeholder="默认值"
+                        onChange={(e) => updateCol(idx, { defaultValue: e.target.value || null })}
+                        className="input-ferro font-mono w-28 py-1"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={col.comment ?? ''}
+                        title={col.comment ?? ''}
+                        placeholder="字段备注"
+                        onChange={(e) => updateCol(idx, { comment: e.target.value || null })}
+                        className="input-ferro w-56 py-1"
+                      />
+                    </td>
+                    <td className="text-center">
+                      <button
+                        type="button"
+                        onClick={() => setColumns((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1 rounded cursor-pointer"
+                        style={{ color: 'var(--danger)' }}
+                        title="删除字段"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {columns.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
+                      <div className="flex flex-col items-center gap-2.5">
+                        <span>暂无字段，点击右上角「添加字段」或下方按钮开始定义表结构</span>
+                        <button type="button" onClick={addColumn} className="btn-ferro">
+                          <Plus size={13} />
+                          <span>添加第一个字段</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 overflow-auto nice-scroll">
+            <table className="ferro-table">
+              <thead>
+                <tr>
+                  <th>索引名</th>
+                  <th>包含字段 (逗号分隔)</th>
+                  <th style={{ width: 92, textAlign: 'center' }}>唯一索引</th>
+                  <th>方法</th>
+                  <th style={{ width: 56, textAlign: 'center' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {indexes.map((ix, idx) => (
+                  <tr key={idx}>
+                    <td>
+                      <input
+                        type="text"
+                        value={ix.name}
+                        onChange={(e) =>
+                          setIndexes((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                          )
+                        }
+                        className="input-ferro font-mono w-48 py-1"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={ix.columns.join(', ')}
+                        onChange={(e) =>
+                          setIndexes((prev) =>
+                            prev.map((x, i) =>
+                              i === idx
+                                ? {
+                                    ...x,
+                                    columns: e.target.value
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                        className="input-ferro font-mono w-56 py-1"
+                      />
+                    </td>
+                    <td className="text-center">
+                      <input
+                        type="checkbox"
+                        checked={ix.isUnique}
+                        onChange={(e) =>
+                          setIndexes((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, isUnique: e.target.checked } : x)),
+                          )
+                        }
+                        className="cursor-pointer"
+                      />
+                    </td>
+                    <td className="font-mono">{ix.method}</td>
+                    <td className="text-center">
+                      <button
+                        type="button"
+                        onClick={() => setIndexes((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1 rounded cursor-pointer"
+                        style={{ color: 'var(--danger)' }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {indexes.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="text-center py-8" style={{ color: 'var(--text-muted)' }}>
+                      暂无索引，点击右上角「新建索引」添加
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Resizable Splitter Handle */}
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          title="上下拖拽调整字段编辑区与实时 DDL 预览高度（双击重置）"
+          onMouseDown={startDdlResize}
+          onDoubleClick={() => setDdlHeight(192)}
+          className="h-2 shrink-0 border-y flex items-center justify-center cursor-row-resize select-none group"
+          style={{
+            borderColor: 'var(--border-color)',
+            background: 'var(--island-bg)',
+          }}
+        >
+          <span
+            className="w-10 h-0.5 rounded-full transition-all group-hover:w-16"
+            style={{ background: 'var(--border-strong)' }}
+          />
+        </div>
+
+        {/* Live DDL Preview */}
+        <div
+          className="shrink-0 flex flex-col"
+          style={{ height: `${ddlHeight}px`, background: 'var(--island-bg)' }}
+        >
+          <div
+            className="px-4 py-1.5 border-b flex items-center justify-between text-xs shrink-0"
+            style={{ borderColor: 'var(--border-color)' }}
+          >
+            <span className="font-semibold">
+              实时 DDL 预览 ({conn.driver.toUpperCase()} 方言)
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await copyTextToClipboard(ddlPreview);
+                if (ok) onNotify('DDL 已复制到剪贴板');
+              }}
+              className="btn-ferro"
+            >
+              <Copy size={12} />
+              <span>复制 DDL</span>
+            </button>
+          </div>
+          <pre
+            className="flex-1 overflow-auto nice-scroll p-3 m-0 font-mono text-xs leading-5 select-text cursor-text"
+            style={{ background: 'var(--surface-bg)', color: 'var(--text-primary)' }}
+          >
+            {ddlPreview}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+};

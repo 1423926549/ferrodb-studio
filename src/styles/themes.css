@@ -1,0 +1,607 @@
+@import "tailwindcss";
+
+/* =========================================================
+   UNIFIED DESIGN SYSTEM:
+   Style 4 (Floating Islands Light) + Style 2 (Bioluminescent Glass Dark)
+   ========================================================= */
+.ferro-shell {
+  --font-sans: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+
+  --radius-island: 16px;
+  --radius-ctrl: 10px;
+  --gap-island: 12px;
+  --pad-shell: 12px;
+
+  font-family: var(--font-sans);
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: var(--pad-shell);
+  gap: var(--gap-island);
+  background: var(--shell-bg);
+  color: var(--text-primary);
+  transition: background-color 280ms ease, color 220ms ease;
+}
+
+/* ---------------------------------------------------------
+   DARK POLARITY: Bioluminescent Glass
+   --------------------------------------------------------- */
+.ferro-shell[data-polarity="dark"] {
+  --shell-bg: #060a14;
+  --island-bg: rgba(13, 21, 38, 0.72);
+  --surface-bg: rgba(17, 27, 48, 0.78);
+  --surface-elevated: rgba(24, 36, 63, 0.92);
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --surface-active: rgba(255, 255, 255, 0.11);
+  --border-color: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.19);
+  --text-primary: #ecf2ff;
+  --text-secondary: #a8b8d8;
+  --text-muted: #7f92b8;
+  --island-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 16px 40px -12px rgba(0, 0, 0, 0.62);
+  --island-blur: blur(18px);
+
+  --accent: #00d4ff;
+  --accent-soft: rgba(0, 212, 255, 0.17);
+  --accent-contrast: #04131e;
+  --aura-primary: rgba(0, 212, 255, 0.24);
+  --aura-secondary: rgba(56, 189, 248, 0.14);
+
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.16);
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.16);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.18);
+  --table-header-bg: #0f182b;
+
+  --badge-mysql: #38bdf8;
+  --badge-mysql-soft: rgba(56, 189, 248, 0.17);
+  --badge-postgres: #818cf8;
+  --badge-postgres-soft: rgba(129, 140, 248, 0.19);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="mysql"] {
+  --accent: #00d4ff;
+  --accent-soft: rgba(0, 212, 255, 0.18);
+  --accent-contrast: #031520;
+  --aura-primary: rgba(0, 212, 255, 0.25);
+  --aura-secondary: rgba(14, 165, 233, 0.15);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="postgres"] {
+  --accent: #818cf8;
+  --accent-soft: rgba(129, 140, 248, 0.2);
+  --accent-contrast: #0b0d24;
+  --aura-primary: rgba(99, 102, 241, 0.28);
+  --aura-secondary: rgba(56, 189, 248, 0.14);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="sqlite"] {
+  --accent: #10b981;
+  --accent-soft: rgba(16, 185, 129, 0.19);
+  --accent-contrast: #041b13;
+  --aura-primary: rgba(16, 185, 129, 0.24);
+  --aura-secondary: rgba(6, 182, 212, 0.13);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="redis"] {
+  --accent: #fb7185;
+  --accent-soft: rgba(251, 113, 133, 0.2);
+  --accent-contrast: #24060d;
+  --aura-primary: rgba(251, 113, 133, 0.26);
+  --aura-secondary: rgba(244, 63, 94, 0.14);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="mssql"] {
+  --accent: #c084fc;
+  --accent-soft: rgba(192, 132, 252, 0.2);
+  --accent-contrast: #19072b;
+  --aura-primary: rgba(192, 132, 252, 0.25);
+  --aura-secondary: rgba(99, 102, 241, 0.14);
+}
+
+.ferro-shell[data-polarity="dark"][data-env="prod"] {
+  --aura-secondary: rgba(251, 113, 133, 0.24);
+}
+
+/* ---------------------------------------------------------
+   LIGHT POLARITY: Floating Islands Daylight
+   --------------------------------------------------------- */
+.ferro-shell[data-polarity="light"] {
+  --shell-bg: #e5ebf3;
+  --island-bg: rgba(255, 255, 255, 0.94);
+  --surface-bg: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-hover: #f1f5f9;
+  --surface-active: #e6eef9;
+  --border-color: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --island-shadow: 0 10px 28px -8px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --island-blur: blur(12px);
+
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --accent-contrast: #ffffff;
+  --aura-primary: rgba(37, 99, 235, 0.09);
+  --aura-secondary: rgba(14, 165, 233, 0.07);
+
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.11);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --danger: #e11d48;
+  --danger-soft: rgba(225, 29, 72, 0.11);
+  --table-header-bg: #f4f7fb;
+
+  --badge-mysql: #0284c7;
+  --badge-mysql-soft: rgba(2, 132, 199, 0.12);
+  --badge-postgres: #4f46e5;
+  --badge-postgres-soft: rgba(79, 70, 229, 0.12);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="mysql"] {
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.11);
+  --aura-primary: rgba(2, 132, 199, 0.11);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="postgres"] {
+  --accent: #4f46e5;
+  --accent-soft: rgba(79, 70, 229, 0.11);
+  --aura-primary: rgba(79, 70, 229, 0.11);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="sqlite"] {
+  --accent: #059669;
+  --accent-soft: rgba(5, 150, 105, 0.11);
+  --aura-primary: rgba(5, 150, 105, 0.1);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="redis"] {
+  --accent: #e11d48;
+  --accent-soft: rgba(225, 29, 72, 0.11);
+  --aura-primary: rgba(225, 29, 72, 0.1);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="mssql"] {
+  --accent: #7c3aed;
+  --accent-soft: rgba(124, 58, 237, 0.11);
+  --aura-primary: rgba(124, 58, 237, 0.1);
+}
+
+.ferro-shell[data-polarity="light"][data-env="prod"] {
+  --aura-secondary: rgba(225, 29, 72, 0.11);
+}
+
+/* =========================================================
+   ISLAND SURFACES, AURA & CAPSULE
+   ========================================================= */
+.bio-aura {
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background:
+    radial-gradient(680px circle at 12% 8%, var(--aura-primary), transparent 62%),
+    radial-gradient(580px circle at 88% 88%, var(--aura-secondary), transparent 60%);
+  transition: background 400ms ease;
+}
+
+.prod-beacon-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  z-index: 60;
+  background: linear-gradient(90deg, var(--danger), var(--warning), var(--danger));
+}
+
+@layer components {
+  .island-card {
+    position: relative;
+    z-index: 2;
+    background: var(--island-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-island);
+    box-shadow: var(--island-shadow);
+    backdrop-filter: var(--island-blur);
+    -webkit-backdrop-filter: var(--island-blur);
+  }
+
+  .workspace-island {
+    position: relative;
+    z-index: 2;
+    background: var(--surface-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-island);
+    box-shadow: var(--island-shadow);
+    backdrop-filter: var(--island-blur);
+    -webkit-backdrop-filter: var(--island-blur);
+    overflow: hidden;
+  }
+
+  .btn-ferro {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: var(--radius-ctrl);
+    border: 1px solid var(--border-color);
+    background: var(--surface-elevated);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: background-color 150ms ease, border-color 150ms ease, transform 100ms ease, box-shadow 150ms ease;
+    white-space: nowrap;
+  }
+
+  .btn-ferro:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .btn-ferro:active {
+    transform: translateY(1px);
+  }
+
+  .btn-ferro-accent {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: var(--accent);
+  }
+
+  .btn-ferro-accent:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    filter: brightness(1.07);
+  }
+
+  .ferro-shell[data-polarity="dark"] .btn-ferro-accent {
+    box-shadow: 0 0 18px -4px var(--accent);
+  }
+
+  .input-ferro {
+    background: var(--surface-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-ctrl);
+    padding: 6px 10px;
+    font-size: 12px;
+    outline: none;
+    transition: border-color 150ms ease;
+  }
+
+  .input-ferro:focus {
+    border-color: var(--accent);
+  }
+
+  .input-ferro::placeholder {
+    color: var(--text-muted);
+  }
+
+  .ferro-shell input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    display: inline-grid;
+    place-content: center;
+    vertical-align: middle;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex-shrink: 0;
+    border-radius: 5px;
+    border: 1.5px solid var(--border-strong);
+    background: var(--surface-elevated);
+    cursor: pointer;
+    outline: none;
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      box-shadow 150ms ease,
+      transform 110ms ease;
+  }
+
+  .ferro-shell input[type="checkbox"]:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--surface-hover);
+  }
+
+  .ferro-shell input[type="checkbox"]:focus-visible {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .ferro-shell input[type="checkbox"]:active:not(:disabled) {
+    transform: scale(0.93);
+  }
+
+  .ferro-shell input[type="checkbox"]:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ferro-shell input[type="checkbox"]::after {
+    content: '';
+    width: 8px;
+    height: 5px;
+    border-left: 2px solid var(--accent-contrast);
+    border-bottom: 2px solid var(--accent-contrast);
+    transform: translateY(-1px) rotate(-45deg) scale(0);
+    opacity: 0;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease;
+  }
+
+  .ferro-shell input[type="checkbox"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .ferro-shell input[type="checkbox"]:checked::after {
+    transform: translateY(-1px) rotate(-45deg) scale(1);
+    opacity: 1;
+  }
+
+  .ferro-shell[data-polarity="dark"] input[type="checkbox"]:checked {
+    box-shadow: 0 0 12px -2px var(--accent);
+  }
+
+  .mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* LED dots */
+  .led-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 9999px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .led-ok {
+    background: var(--success);
+    box-shadow: 0 0 8px var(--success);
+  }
+
+  .led-warn {
+    background: var(--warning);
+    box-shadow: 0 0 8px var(--warning);
+  }
+
+  .led-danger {
+    background: var(--danger);
+    box-shadow: 0 0 8px var(--danger);
+  }
+
+  /* Docked Bottom Status Bar (no overlap on content) */
+  .execution-capsule-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 14px;
+    border-top: 1px solid var(--border-color);
+    background: var(--island-bg);
+    font-size: 12px;
+  }
+
+  .workspace-capsule-pad {
+    padding-bottom: 0;
+  }
+
+  /* Data Grid Table */
+  .ferro-shell ::selection {
+    background: color-mix(in srgb, var(--accent) 34%, transparent);
+    color: var(--text-primary);
+  }
+
+  .ferro-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 13px;
+  }
+
+  .ferro-table.has-col-widths {
+    table-layout: fixed;
+  }
+
+  .ferro-table.has-col-widths th,
+  .ferro-table.has-col-widths td {
+    max-width: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ferro-table.has-col-widths td.cell-editing {
+    overflow: visible;
+  }
+
+  .col-resize-handle {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 6;
+    display: flex;
+    align-items: stretch;
+    justify-content: flex-end;
+  }
+
+  .col-resize-handle::after {
+    content: '';
+    width: 2px;
+    margin: 5px 1px;
+    border-radius: 9999px;
+    background: transparent;
+    transition: background-color 140ms ease;
+  }
+
+  .col-resize-handle:hover::after {
+    background: var(--accent);
+  }
+
+  .ferro-table th {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    background: var(--table-header-bg);
+    color: var(--text-secondary);
+    font-weight: 600;
+    font-size: 12px;
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-color);
+    border-right: 1px solid var(--border-color);
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .ferro-table td {
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--border-color);
+    border-right: 1px solid var(--border-color);
+    color: var(--text-primary);
+    white-space: nowrap;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ferro-table tbody tr:hover td {
+    background: var(--surface-hover);
+  }
+
+  .ferro-table td.cell-dirty {
+    background: var(--warning-soft) !important;
+    box-shadow: inset 0 0 0 1px var(--warning);
+  }
+
+  .ferro-table td.cell-editing {
+    position: relative;
+    overflow: visible;
+    z-index: 12;
+  }
+
+  .cell-editor-overlay {
+    position: absolute;
+    top: -1px;
+    bottom: -1px;
+    left: -1px;
+    min-width: calc(100% + 2px);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px;
+    background: var(--surface-elevated);
+    box-shadow: inset 0 0 0 1.5px var(--accent), 0 8px 20px -6px rgba(0, 0, 0, 0.4);
+    border-radius: 4px;
+    z-index: 15;
+  }
+
+  .ferro-table tr.row-inserted td {
+    background: var(--success-soft);
+  }
+
+  .ferro-table tr.row-deleted td {
+    background: var(--danger-soft);
+    text-decoration: line-through;
+    opacity: 0.72;
+  }
+
+  /* Tab underline glow in dark polarity */
+  .tab-item {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    transition: color 150ms ease, border-color 150ms ease;
+    white-space: nowrap;
+  }
+
+  .tab-item:hover {
+    color: var(--text-primary);
+  }
+
+  .tab-item.active {
+    color: var(--text-primary);
+    border-bottom-color: var(--accent);
+  }
+
+  .ferro-shell[data-polarity="dark"] .tab-item.active::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 0;
+    height: 2px;
+    background: var(--accent);
+    box-shadow: 0 0 12px 1px var(--accent);
+  }
+
+  .tree-row {
+    background: transparent;
+  }
+
+  .tree-row:hover {
+    background: var(--surface-hover);
+  }
+}
+
+/* Compact horizontal scrollbar for workspace tabs */
+.tab-scroll::-webkit-scrollbar {
+  height: 3px;
+  width: 0;
+}
+
+.tab-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+.tab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Nice scrollbars */
+.nice-scroll {
+  scrollbar-gutter: stable;
+}
+
+.nice-scroll::-webkit-scrollbar,
+.cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.nice-scroll::-webkit-scrollbar-thumb,
+.cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+.nice-scroll::-webkit-scrollbar-track,
+.cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-track {
+  background: transparent;
+}

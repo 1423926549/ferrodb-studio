@@ -1,0 +1,724 @@
+use crate::ddl::{generate_alter_ddl, generate_create_table_sql};
+use crate::drivers::mssql::MssqlDriver;
+use crate::drivers::mysql::MysqlDriver;
+use crate::drivers::postgres::PostgresDriver;
+use crate::drivers::redis_driver::RedisDriver;
+use crate::drivers::sqlite::SqliteDriver;
+use crate::drivers::{QueryCancelContext, SqlDatabaseDriver};
+use crate::models::{
+    ApplyDdlRequest, BatchMutationRequest, CancelQueryResult, ConnectionConfig, ConnectionInput,
+    CsvPreviewRequest, CsvPreviewResult, DbDriver, DdlPreviewRequest, ExecuteSqlRequest,
+    ExportRequest, ExportResult, ExportResultSetRequest, ImportRequest, ImportResult, ObjectTree,
+    PageQueryRequest, QueryHistoryEntry, QueryResult, RedisCommandResult, RedisKeyDetail,
+    RedisSaveKeyRequest, RedisScanPage, TableObject, TableSchema, TestConnectionResult,
+};
+use crate::ssh_tunnel::ActiveTunnel;
+use crate::storage::AppStorage;
+use crate::transfer::{
+    preview_csv_import as run_csv_preview, run_export_result_set, run_export_with_progress,
+    run_import_with_progress, ProgressCallback,
+};
+use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::{Emitter, State};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+pub enum DriverHandle {
+    Sql(Arc<dyn SqlDatabaseDriver>),
+    Redis(Arc<RedisDriver>),
+}
+
+pub struct ActiveSession {
+    pub config: ConnectionConfig,
+    pub handle: DriverHandle,
+    pub tunnel: Option<ActiveTunnel>,
+}
+
+#[derive(Clone)]
+pub struct ActiveQueryState {
+    pub cancel: QueryCancelContext,
+    pub db_cancelled: Arc<AtomicBool>,
+    pub driver: DbDriver,
+}
+
+pub struct AppState {
+    pub storage: Arc<AppStorage>,
+    pub sessions: Arc<RwLock<HashMap<String, ActiveSession>>>,
+    pub active_queries: Arc<RwLock<HashMap<String, ActiveQueryState>>>,
+    pub active_transfers: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+async fn establish_driver(cfg: &ConnectionConfig) -> anyhow::Result<(DriverHandle, Option<ActiveTunnel>)> {
+    if cfg.driver == DbDriver::Sqlite {
+        let drv = SqliteDriver::connect(cfg).await?;
+        return Ok((DriverHandle::Sql(Arc::new(drv)), None));
+    }
+
+    let tunnel = if let Some(ssh) = &cfg.ssh {
+        if ssh.enabled {
+            let remote_host = cfg
+                .host
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("127.0.0.1");
+            let default_port = match cfg.driver {
+                DbDriver::Mysql => 3306,
+                DbDriver::Postgres => 5432,
+                DbDriver::Redis => 6379,
+                DbDriver::Mssql => 1433,
+                DbDriver::Sqlite => 0,
+            };
+            let remote_port = cfg.port.unwrap_or(default_port);
+            Some(ActiveTunnel::start(ssh, remote_host, remote_port).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let t_port = tunnel.as_ref().map(|t| t.local_port);
+
+    let res: anyhow::Result<DriverHandle> = match cfg.driver {
+        DbDriver::Mysql => MysqlDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Sql(Arc::new(d))),
+        DbDriver::Postgres => PostgresDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Sql(Arc::new(d))),
+        DbDriver::Mssql => MssqlDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Sql(Arc::new(d))),
+        DbDriver::Redis => RedisDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Redis(Arc::new(d))),
+        DbDriver::Sqlite => unreachable!(),
+    };
+
+    match res {
+        Ok(handle) => Ok((handle, tunnel)),
+        Err(e) => {
+            if let Some(t) = tunnel {
+                t.close();
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn get_sql_driver(state: &AppState, conn_id: &str) -> Result<Arc<dyn SqlDatabaseDriver>, String> {
+    let sessions = state.sessions.read().await;
+    let sess = sessions
+        .get(conn_id)
+        .ok_or_else(|| "当前连接尚未建立会话，请先点击连接".to_string())?;
+    match &sess.handle {
+        DriverHandle::Sql(d) => Ok(d.clone()),
+        DriverHandle::Redis(_) => Err("Redis 连接不支持关系型 SQL 操作".to_string()),
+    }
+}
+
+async fn get_redis_driver(state: &AppState, conn_id: &str) -> Result<Arc<RedisDriver>, String> {
+    let sessions = state.sessions.read().await;
+    let sess = sessions
+        .get(conn_id)
+        .ok_or_else(|| "Redis 连接尚未建立会话，请先点击连接".to_string())?;
+    match &sess.handle {
+        DriverHandle::Redis(d) => Ok(d.clone()),
+        DriverHandle::Sql(_) => Err("当前连接不是 Redis 引擎".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<ConnectionConfig>, String> {
+    state.storage.list_connections().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_connection(
+    state: State<'_, AppState>,
+    input: ConnectionInput,
+) -> Result<ConnectionConfig, String> {
+    state.storage.save_connection(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_connection(state: State<'_, AppState>, connection_id: String) -> Result<(), String> {
+    let removed = {
+        let mut sessions = state.sessions.write().await;
+        sessions.remove(&connection_id)
+    };
+    if let Some(sess) = removed {
+        if let DriverHandle::Sql(d) = sess.handle {
+            d.close().await;
+        }
+        if let Some(t) = sess.tunnel {
+            t.close();
+        }
+    }
+    state
+        .storage
+        .delete_connection(&connection_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_connection(input: ConnectionInput) -> Result<TestConnectionResult, String> {
+    let start = Instant::now();
+    let cfg = ConnectionConfig {
+        id: input.id.unwrap_or_else(|| "test".to_string()),
+        name: input.name,
+        group: input.group,
+        driver: input.driver,
+        env: input.env,
+        host: input.host,
+        port: input.port,
+        database: input.database,
+        username: input.username,
+        password: input.password,
+        file_path: input.file_path,
+        use_tls: input.use_tls,
+        ssh: input.ssh,
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    match establish_driver(&cfg).await {
+        Ok((handle, tunnel)) => {
+            let ver_res = match &handle {
+                DriverHandle::Sql(d) => d.test_ping().await,
+                DriverHandle::Redis(r) => r.test_ping().await,
+            };
+            if let DriverHandle::Sql(d) = handle {
+                d.close().await;
+            }
+            if let Some(t) = tunnel {
+                t.close();
+            }
+            let ms = start.elapsed().as_millis() as u64;
+            match ver_res {
+                Ok(ver) => Ok(TestConnectionResult {
+                    success: true,
+                    latency_ms: ms,
+                    server_version: ver.clone(),
+                    message: format!("连接成功 · {ver} · 耗时 {ms}ms"),
+                }),
+                Err(e) => Ok(TestConnectionResult {
+                    success: false,
+                    latency_ms: ms,
+                    server_version: String::new(),
+                    message: format!("握手后探活失败: {e}"),
+                }),
+            }
+        }
+        Err(e) => Ok(TestConnectionResult {
+            success: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            server_version: String::new(),
+            message: format!("{e:#}"),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn connect_session(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<ObjectTree, String> {
+    let cfg = state
+        .storage
+        .get_connection(&connection_id)
+        .map_err(|e| e.to_string())?;
+
+    // Close existing session if present
+    let prev = {
+        let mut sessions = state.sessions.write().await;
+        sessions.remove(&connection_id)
+    };
+    if let Some(old) = prev {
+        if let DriverHandle::Sql(d) = old.handle {
+            d.close().await;
+        }
+        if let Some(t) = old.tunnel {
+            t.close();
+        }
+    }
+
+    let (handle, tunnel) = establish_driver(&cfg)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+
+    let tree = match &handle {
+        DriverHandle::Sql(d) => d
+            .list_object_tree(&connection_id)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+        DriverHandle::Redis(d) => d
+            .list_databases(&connection_id)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+    };
+
+    let mut sessions = state.sessions.write().await;
+    sessions.insert(
+        connection_id,
+        ActiveSession {
+            config: cfg,
+            handle,
+            tunnel,
+        },
+    );
+
+    Ok(tree)
+}
+
+#[tauri::command]
+pub async fn disconnect_session(state: State<'_, AppState>, connection_id: String) -> Result<(), String> {
+    let removed = {
+        let mut sessions = state.sessions.write().await;
+        sessions.remove(&connection_id)
+    };
+    if let Some(sess) = removed {
+        if let DriverHandle::Sql(d) = sess.handle {
+            d.close().await;
+        }
+        if let Some(t) = sess.tunnel {
+            t.close();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_object_tree(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<ObjectTree, String> {
+    let sessions = state.sessions.read().await;
+    if let Some(sess) = sessions.get(&connection_id) {
+        return match &sess.handle {
+            DriverHandle::Sql(d) => d
+                .list_object_tree(&connection_id)
+                .await
+                .map_err(|e| format!("{e:#}")),
+            DriverHandle::Redis(d) => d
+                .list_databases(&connection_id)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        };
+    }
+    drop(sessions);
+    connect_session(state, connection_id).await
+}
+
+#[tauri::command]
+pub async fn list_database_tables(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+) -> Result<Vec<TableObject>, String> {
+    let drv = get_sql_driver(&state, &connection_id).await?;
+    drv.list_database_tables(&database)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn fetch_table_page(
+    state: State<'_, AppState>,
+    req: PageQueryRequest,
+) -> Result<QueryResult, String> {
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    drv.fetch_table_page(&req).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn get_table_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: Option<String>,
+    table_name: String,
+) -> Result<TableSchema, String> {
+    let drv = get_sql_driver(&state, &connection_id).await?;
+    drv.get_table_schema(database.as_deref(), &table_name)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn apply_table_mutations(
+    state: State<'_, AppState>,
+    req: BatchMutationRequest,
+) -> Result<u64, String> {
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    drv.apply_mutations(req.database.as_deref(), &req.table_name, &req.mutations)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn execute_sql(
+    state: State<'_, AppState>,
+    req: ExecuteSqlRequest,
+) -> Result<QueryResult, String> {
+    let conn_meta = {
+        let sessions = state.sessions.read().await;
+        sessions.get(&req.connection_id).map(|s| (s.config.name.clone(), s.config.driver))
+    }
+    .ok_or_else(|| "当前连接尚未建立会话，请先点击连接".to_string())?;
+
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    let query_id = req
+        .query_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let cancel_ctx = QueryCancelContext::new();
+    let db_cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut aq = state.active_queries.write().await;
+        aq.insert(
+            query_id.clone(),
+            ActiveQueryState {
+                cancel: cancel_ctx.clone(),
+                db_cancelled: db_cancelled.clone(),
+                driver: conn_meta.1,
+            },
+        );
+    }
+
+    let start = Instant::now();
+    let cancel_wait = cancel_ctx.clone();
+    let res = tokio::select! {
+        biased;
+        _ = cancel_wait.wait_cancelled() => Err(anyhow::anyhow!("查询已取消")),
+        out = drv.execute_sql_cancellable(req.database.as_deref(), &req.sql, Some(cancel_ctx.clone())) => out,
+    };
+
+    {
+        let mut aq = state.active_queries.write().await;
+        aq.remove(&query_id);
+    }
+
+    let was_cancelled = cancel_ctx.is_cancelled();
+    let was_db_cancelled = db_cancelled.load(Ordering::SeqCst);
+    let final_res = if was_cancelled {
+        if was_db_cancelled {
+            Err("查询已在数据库服务端取消".to_string())
+        } else {
+            Err("已停止等待查询结果（当前连接引擎未确认服务端终止）".to_string())
+        }
+    } else {
+        res.map_err(|e| format!("{e:#}"))
+    };
+
+    let entry = match &final_res {
+        Ok(qr) => QueryHistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            connection_id: req.connection_id.clone(),
+            connection_name: conn_meta.0,
+            driver: conn_meta.1,
+            database: req.database.clone(),
+            sql: req.sql.clone(),
+            execution_ms: qr.execution_ms,
+            row_count: qr.rows.len(),
+            success: true,
+            error: None,
+            executed_at: Utc::now().to_rfc3339(),
+        },
+        Err(err_msg) => QueryHistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            connection_id: req.connection_id.clone(),
+            connection_name: conn_meta.0,
+            driver: conn_meta.1,
+            database: req.database.clone(),
+            sql: req.sql.clone(),
+            execution_ms: start.elapsed().as_millis() as u64,
+            row_count: 0,
+            success: false,
+            error: Some(err_msg.clone()),
+            executed_at: Utc::now().to_rfc3339(),
+        },
+    };
+    let _ = state.storage.append_history(entry);
+
+    final_res
+}
+
+#[tauri::command]
+pub async fn cancel_query(
+    state: State<'_, AppState>,
+    query_id: String,
+) -> Result<CancelQueryResult, String> {
+    let entry = {
+        let aq = state.active_queries.read().await;
+        aq.get(&query_id).cloned()
+    };
+
+    let Some(active) = entry else {
+        return Ok(CancelQueryResult {
+            found: false,
+            db_cancelled: false,
+            status: "not_found".to_string(),
+            message: "查询已完成或不存在".to_string(),
+        });
+    };
+
+    let server_handle = active.cancel.server_handle.lock().await.clone();
+    let db_cancelled = if let Some(handle) = server_handle {
+        handle.cancel_on_server().await.unwrap_or(false)
+    } else {
+        false
+    };
+    if db_cancelled {
+        active.db_cancelled.store(true, Ordering::SeqCst);
+    }
+    active.cancel.trigger_cancel();
+
+    if db_cancelled {
+        Ok(CancelQueryResult {
+            found: true,
+            db_cancelled: true,
+            status: "db_cancelled".to_string(),
+            message: format!("数据库已取消查询 ({})", active.driver.as_str().to_uppercase()),
+        })
+    } else {
+        Ok(CancelQueryResult {
+            found: true,
+            db_cancelled: false,
+            status: "wait_stopped".to_string(),
+            message: "已停止界面等待（未确认数据库服务端终止）".to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn get_query_history(state: State<'_, AppState>) -> Result<Vec<QueryHistoryEntry>, String> {
+    state.storage.list_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn clear_query_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.storage.clear_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_ddl_preview(req: DdlPreviewRequest) -> Result<String, String> {
+    if req.is_new_table {
+        Ok(generate_create_table_sql(
+            req.driver,
+            &req.table_name,
+            &req.desired_columns,
+            &req.desired_indexes,
+        ))
+    } else {
+        Ok(generate_alter_ddl(
+            req.driver,
+            &req.table_name,
+            &req.original_columns,
+            &req.desired_columns,
+            &req.original_indexes,
+            &req.desired_indexes,
+        ))
+    }
+}
+
+#[tauri::command]
+pub async fn apply_ddl(state: State<'_, AppState>, req: ApplyDdlRequest) -> Result<u64, String> {
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    drv.apply_ddl(req.database.as_deref(), &req.ddl_sql)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn create_sqlite_database(file_path: String) -> Result<String, String> {
+    SqliteDriver::create_database_file(&file_path)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(file_path)
+}
+
+#[tauri::command]
+pub async fn redis_scan_keys(
+    state: State<'_, AppState>,
+    connection_id: String,
+    pattern: String,
+    count: Option<usize>,
+    cursor: Option<u64>,
+    db: Option<i64>,
+) -> Result<RedisScanPage, String> {
+    let drv = get_redis_driver(&state, &connection_id).await?;
+    drv.scan_keys(&pattern, cursor.unwrap_or(0), count.unwrap_or(150), db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn redis_get_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    key: String,
+    db: Option<i64>,
+) -> Result<RedisKeyDetail, String> {
+    let drv = get_redis_driver(&state, &connection_id).await?;
+    drv.get_key_detail(&key, db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn redis_set_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    key: String,
+    value: String,
+    ttl: Option<i64>,
+    db: Option<i64>,
+) -> Result<(), String> {
+    let drv = get_redis_driver(&state, &connection_id).await?;
+    drv.set_string_key(&key, &value, ttl, db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn redis_save_key(
+    state: State<'_, AppState>,
+    req: RedisSaveKeyRequest,
+) -> Result<(), String> {
+    let drv = get_redis_driver(&state, &req.connection_id).await?;
+    drv.save_key(&req).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn redis_delete_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    key: String,
+    db: Option<i64>,
+) -> Result<u64, String> {
+    let drv = get_redis_driver(&state, &connection_id).await?;
+    drv.delete_key(&key, db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn redis_exec_command(
+    state: State<'_, AppState>,
+    connection_id: String,
+    command: String,
+    db: Option<i64>,
+) -> Result<RedisCommandResult, String> {
+    let drv = get_redis_driver(&state, &connection_id).await?;
+    drv.exec_command(&command, db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn export_data(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: ExportRequest,
+) -> Result<ExportResult, String> {
+    let driver_kind = {
+        let sessions = state.sessions.read().await;
+        sessions
+            .get(&req.connection_id)
+            .map(|s| s.config.driver)
+            .ok_or_else(|| "当前连接尚未建立会话".to_string())?
+    };
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    let task_id = req.task_id.clone().filter(|s| !s.trim().is_empty());
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(tid) = task_id.as_ref() {
+        state
+            .active_transfers
+            .write()
+            .await
+            .insert(tid.clone(), cancel.clone());
+    }
+    let progress_cb: Option<ProgressCallback> = task_id.as_ref().map(|_| {
+        let app_handle = app.clone();
+        Arc::new(move |ev| {
+            let _ = app_handle.emit("transfer-progress", ev);
+        }) as ProgressCallback
+    });
+
+    let res = run_export_with_progress(driver_kind, drv.as_ref(), &req, Some(cancel), progress_cb)
+        .await
+        .map_err(|e| format!("{e:#}"));
+
+    if let Some(tid) = task_id.as_deref() {
+        state.active_transfers.write().await.remove(tid);
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn export_result_set(req: ExportResultSetRequest) -> Result<ExportResult, String> {
+    run_export_result_set(&req).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn preview_csv_import(
+    state: State<'_, AppState>,
+    req: CsvPreviewRequest,
+) -> Result<CsvPreviewResult, String> {
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    run_csv_preview(drv.as_ref(), &req)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn import_data(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: ImportRequest,
+) -> Result<ImportResult, String> {
+    let drv = get_sql_driver(&state, &req.connection_id).await?;
+    let task_id = req.task_id.clone().filter(|s| !s.trim().is_empty());
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(tid) = task_id.as_ref() {
+        state
+            .active_transfers
+            .write()
+            .await
+            .insert(tid.clone(), cancel.clone());
+    }
+    let progress_cb: Option<ProgressCallback> = task_id.as_ref().map(|_| {
+        let app_handle = app.clone();
+        Arc::new(move |ev| {
+            let _ = app_handle.emit("transfer-progress", ev);
+        }) as ProgressCallback
+    });
+
+    let res = run_import_with_progress(drv.as_ref(), &req, Some(cancel), progress_cb)
+        .await
+        .map_err(|e| format!("{e:#}"));
+
+    if let Some(tid) = task_id.as_deref() {
+        state.active_transfers.write().await.remove(tid);
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<bool, String> {
+    let transfers = state.active_transfers.read().await;
+    if let Some(flag) = transfers.get(&task_id) {
+        flag.store(true, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}

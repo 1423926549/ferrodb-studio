@@ -1,0 +1,1548 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ChevronDown,
+  ChevronRight,
+  Columns3,
+  Database,
+  Download,
+  Edit3,
+  Eye,
+  FolderMinus,
+  FolderOpen,
+  KeyRound,
+  ListTree,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Table2,
+  TerminalSquare,
+  Trash2,
+  Unplug,
+  Upload,
+  Wrench,
+} from 'lucide-react';
+import type {
+  ConnectionConfig,
+  ObjectTree,
+  TableObject,
+  TableSchema,
+  WorkspaceTab,
+} from '../types/ferro';
+import { api } from '../api/tauri';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { DriverBadge } from './DriverBadge';
+
+interface SidebarIslandProps {
+  connections: ConnectionConfig[];
+  activeConnId: string | null;
+  activeTab?: WorkspaceTab | null;
+  trees: Record<string, ObjectTree>;
+  connectedIds: Set<string>;
+  connectingId: string | null;
+  loadingDbKeys: Set<string>;
+  connRefreshEpoch?: Record<string, number>;
+  onConnect: (conn: ConnectionConfig) => void;
+  onOpenConnectionOverview: (conn: ConnectionConfig) => void;
+  onOpenDatabaseOverview: (
+    conn: ConnectionConfig,
+    database: string,
+    kindFilter?: 'all' | 'table' | 'view',
+  ) => void;
+  onOpenRedisDb: (conn: ConnectionConfig, dbName: string) => void;
+  onSelectConnection: (connId: string) => void;
+  onDisconnect: (connId: string) => void;
+  onRefreshTree: (connId: string) => void;
+  onLoadDatabaseTables: (connId: string, database: string, force?: boolean) => Promise<void>;
+  onEditConnection: (conn: ConnectionConfig) => void;
+  onDeleteConnection: (conn: ConnectionConfig) => void;
+  onOpenTableData: (conn: ConnectionConfig, database: string, tableName: string) => void;
+  onOpenTableDesigner: (conn: ConnectionConfig, database: string, tableName: string) => void;
+  onRenameTable: (conn: ConnectionConfig, database: string, tableName: string) => void;
+  onNewTable: (conn: ConnectionConfig, database: string) => void;
+  onNewDatabase: (conn: ConnectionConfig) => void;
+  onDropDatabase: (conn: ConnectionConfig, database: string) => void;
+  onDropTable: (
+    conn: ConnectionConfig,
+    database: string,
+    tableName: string,
+    tableKind: 'table' | 'view',
+  ) => void;
+  onNewSqlForConn: (conn: ConnectionConfig, database?: string, initialSql?: string) => void;
+  onImportData: (conn: ConnectionConfig, database: string, tableName?: string) => void;
+  onExportData: (conn: ConnectionConfig, database: string, tableName?: string) => void;
+  onNotify?: (msg: string, isErr?: boolean) => void;
+}
+
+type ContextTarget =
+  | { kind: 'connection'; conn: ConnectionConfig }
+  | { kind: 'database'; conn: ConnectionConfig; database: string }
+  | {
+      kind: 'folder';
+      conn: ConnectionConfig;
+      database: string;
+      folderKind: 'table' | 'view';
+    }
+  | {
+      kind: 'table';
+      conn: ConnectionConfig;
+      database: string;
+      tableName: string;
+      tableKind: 'table' | 'view';
+    };
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  target: ContextTarget;
+}
+
+interface MenuItem {
+  label: string;
+  icon: React.ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+  title?: string;
+  dividerBefore?: boolean;
+  onClick: () => void;
+}
+
+export const SidebarIsland: React.FC<SidebarIslandProps> = ({
+  connections,
+  activeConnId,
+  activeTab,
+  trees,
+  connectedIds,
+  connectingId,
+  loadingDbKeys,
+  connRefreshEpoch,
+  onConnect,
+  onOpenConnectionOverview,
+  onOpenDatabaseOverview,
+  onOpenRedisDb,
+  onSelectConnection,
+  onDisconnect,
+  onRefreshTree,
+  onLoadDatabaseTables,
+  onEditConnection,
+  onDeleteConnection,
+  onOpenTableData,
+  onOpenTableDesigner,
+  onRenameTable,
+  onNewTable,
+  onNewDatabase,
+  onDropDatabase,
+  onDropTable,
+  onNewSqlForConn,
+  onImportData,
+  onExportData,
+  onNotify,
+}) => {
+  const [filter, setFilter] = useState('');
+  const [expandedConns, setExpandedConns] = useState<Set<string>>(new Set());
+  const [expandedDbs, setExpandedDbs] = useState<Set<string>>(new Set());
+  const [categoryFolderOverrides, setCategoryFolderOverrides] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [expandedTables, setExpandedTables] = useState<Set<string>>(new Set());
+  const [expandedMetaFolders, setExpandedMetaFolders] = useState<Set<string>>(new Set());
+  const [tableSchemas, setTableSchemas] = useState<Record<string, TableSchema>>({});
+  const [loadingTableKeys, setLoadingTableKeys] = useState<Set<string>>(new Set());
+  const [tableSchemaErrors, setTableSchemaErrors] = useState<Record<string, string>>({});
+  const [selectedTreeTable, setSelectedTreeTable] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+
+  const prevConnectedRef = useRef<Set<string>>(new Set());
+  const prevRefreshEpochRef = useRef<Record<string, number>>({});
+  const loadingTableKeysRef = useRef<Set<string>>(new Set());
+  const tableSchemasRef = useRef<Record<string, TableSchema>>({});
+  tableSchemasRef.current = tableSchemas;
+
+  const invalidateSchemasByPrefix = useCallback((prefix: string) => {
+    setTableSchemas((prev) => {
+      let changed = false;
+      const next: Record<string, TableSchema> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) changed = true;
+        else next[k] = v;
+      }
+      return changed ? next : prev;
+    });
+    setTableSchemaErrors((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) changed = true;
+        else next[k] = v;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  // Automatically expand connections when they become connected, and remove/prune when disconnected
+  useEffect(() => {
+    const prev = prevConnectedRef.current;
+    const newlyConnected: string[] = [];
+    const disconnected: string[] = [];
+
+    for (const id of connectedIds) {
+      if (!prev.has(id)) newlyConnected.push(id);
+    }
+    for (const id of prev) {
+      if (!connectedIds.has(id)) disconnected.push(id);
+    }
+
+    if (newlyConnected.length > 0 || disconnected.length > 0) {
+      setExpandedConns((curr) => {
+        const next = new Set(curr);
+        for (const id of newlyConnected) next.add(id);
+        for (const id of disconnected) next.delete(id);
+        return next;
+      });
+    }
+
+    if (disconnected.length > 0) {
+      const prefixes = disconnected.map((id) => `${id}:`);
+      const matchesDisconnected = (key: string) => prefixes.some((p) => key.startsWith(p));
+
+      setExpandedDbs((curr) => {
+        const next = new Set(Array.from(curr).filter((k) => !matchesDisconnected(k)));
+        return next.size === curr.size ? curr : next;
+      });
+      setCategoryFolderOverrides((curr) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(curr)) {
+          if (matchesDisconnected(k)) changed = true;
+          else next[k] = v;
+        }
+        return changed ? next : curr;
+      });
+      setExpandedTables((curr) => {
+        const next = new Set(Array.from(curr).filter((k) => !matchesDisconnected(k)));
+        return next.size === curr.size ? curr : next;
+      });
+      setExpandedMetaFolders((curr) => {
+        const next = new Set(Array.from(curr).filter((k) => !matchesDisconnected(k)));
+        return next.size === curr.size ? curr : next;
+      });
+      for (const prefix of prefixes) {
+        invalidateSchemasByPrefix(prefix);
+      }
+    }
+
+    prevConnectedRef.current = new Set(connectedIds);
+  }, [connectedIds, invalidateSchemasByPrefix]);
+
+  useEffect(() => {
+    if (!connRefreshEpoch) return;
+    const prev = prevRefreshEpochRef.current;
+    for (const [connId, epoch] of Object.entries(connRefreshEpoch)) {
+      if ((prev[connId] ?? 0) !== epoch) {
+        invalidateSchemasByPrefix(`${connId}:`);
+      }
+    }
+    prevRefreshEpochRef.current = { ...connRefreshEpoch };
+  }, [connRefreshEpoch, invalidateSchemasByPrefix]);
+
+  // Dismiss context menu on outside click / right-click / Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onContextElsewhere = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-ferro-ctx-target="true"]')) return;
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', onContextElsewhere);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', onContextElsewhere);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ctxMenu]);
+
+  const grouped = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const map = new Map<string, ConnectionConfig[]>();
+    for (const c of connections) {
+      const tree = trees[c.id];
+      const connHit =
+        !q || c.name.toLowerCase().includes(q) || c.driver.toLowerCase().includes(q);
+      const tableHit = tree?.databases.some(
+        (db) =>
+          db.name.toLowerCase().includes(q) ||
+          db.tables.some((t) => t.name.toLowerCase().includes(q)),
+      );
+      if (!connHit && !tableHit) continue;
+      const g = c.group || '默认分组';
+      const arr = map.get(g) ?? [];
+      arr.push(c);
+      map.set(g, arr);
+    }
+    return Array.from(map.entries());
+  }, [connections, trees, filter]);
+
+  const toggleConn = (connId: string) => {
+    setExpandedConns((prev) => {
+      const next = new Set(prev);
+      if (next.has(connId)) next.delete(connId);
+      else next.add(connId);
+      return next;
+    });
+  };
+
+  const loadTableSchema = useCallback(
+    async (connId: string, database: string, tableName: string, force = false) => {
+      const tableKey = `${connId}:${database}:${tableName}`;
+      if (loadingTableKeysRef.current.has(tableKey)) return;
+      if (!force && tableSchemasRef.current[tableKey]) return;
+
+      loadingTableKeysRef.current.add(tableKey);
+      setLoadingTableKeys(new Set(loadingTableKeysRef.current));
+      setTableSchemaErrors((prev) => {
+        if (!(tableKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[tableKey];
+        return next;
+      });
+      try {
+        const schema = await api.getTableSchema(connId, database, tableName);
+        setTableSchemas((prev) => ({ ...prev, [tableKey]: schema }));
+      } catch (err) {
+        setTableSchemaErrors((prev) => ({ ...prev, [tableKey]: String(err) }));
+      } finally {
+        loadingTableKeysRef.current.delete(tableKey);
+        setLoadingTableKeys(new Set(loadingTableKeysRef.current));
+      }
+    },
+    [],
+  );
+
+  const toggleTableExpand = useCallback(
+    (connId: string, database: string, tableName: string) => {
+      const tableKey = `${connId}:${database}:${tableName}`;
+      const willExpand = !expandedTables.has(tableKey);
+      setExpandedTables((prev) => {
+        const next = new Set(prev);
+        if (willExpand) next.add(tableKey);
+        else next.delete(tableKey);
+        return next;
+      });
+      if (willExpand) {
+        setExpandedMetaFolders((prev) => {
+          const colsKey = `${tableKey}:cols`;
+          if (prev.has(colsKey)) return prev;
+          const next = new Set(prev);
+          next.add(colsKey);
+          return next;
+        });
+        void loadTableSchema(connId, database, tableName);
+      }
+    },
+    [expandedTables, loadTableSchema],
+  );
+
+  const toggleMetaFolder = useCallback((metaKey: string) => {
+    setExpandedMetaFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(metaKey)) next.delete(metaKey);
+      else next.add(metaKey);
+      return next;
+    });
+  }, []);
+
+  const toggleCategoryFolder = useCallback((folderKey: string, currentOpen: boolean) => {
+    setCategoryFolderOverrides((prev) => ({ ...prev, [folderKey]: !currentOpen }));
+  }, []);
+
+  const toggleDb = (connId: string, dbName: string, tablesLoaded?: boolean) => {
+    const key = `${connId}:${dbName}`;
+    const willExpand = !expandedDbs.has(key);
+    setExpandedDbs((prev) => {
+      const next = new Set(prev);
+      if (willExpand) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+    if (willExpand && tablesLoaded === false) {
+      void onLoadDatabaseTables(connId, dbName);
+    }
+  };
+
+  const openContextMenu = (e: React.MouseEvent, target: ContextTarget) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 204;
+    const menuHeight = 380;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), target });
+  };
+
+  const menuItems: MenuItem[] = useMemo(() => {
+    if (!ctxMenu) return [];
+    const t = ctxMenu.target;
+
+    if (t.kind === 'connection') {
+      const { conn } = t;
+      const isConnected = connectedIds.has(conn.id);
+      const isExpanded = expandedConns.has(conn.id);
+      const items: MenuItem[] = [];
+
+      if (!isConnected) {
+        items.push({
+          label: '打开连接',
+          icon: <Play size={13} />,
+          onClick: () => onConnect(conn),
+        });
+      } else {
+        items.push({
+          label: isExpanded ? '收起对象树' : '展开对象树',
+          icon: isExpanded ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
+          onClick: () => {
+            onSelectConnection(conn.id);
+            toggleConn(conn.id);
+          },
+        });
+        if (
+          conn.driver === 'mysql' ||
+          conn.driver === 'postgres' ||
+          conn.driver === 'mssql'
+        ) {
+          items.push({
+            label: '新建数据库',
+            icon: <Database size={13} />,
+            onClick: () => onNewDatabase(conn),
+          });
+        }
+        items.push({
+          label: '新建查询 (SQL)',
+          icon: <TerminalSquare size={13} />,
+          onClick: () => onNewSqlForConn(conn),
+        });
+        if (conn.driver !== 'redis') {
+          items.push({
+            label: '刷新对象树',
+            icon: <RefreshCw size={13} />,
+            onClick: () => {
+              invalidateSchemasByPrefix(`${conn.id}:`);
+              onRefreshTree(conn.id);
+            },
+          });
+        }
+        items.push({
+          label: '断开连接',
+          icon: <Unplug size={13} />,
+          onClick: () => onDisconnect(conn.id),
+        });
+      }
+
+      items.push({
+        label: '编辑连接',
+        icon: <Edit3 size={13} />,
+        title: '编辑连接配置',
+        dividerBefore: true,
+        onClick: () => onEditConnection(conn),
+      });
+      items.push({
+        label: '删除连接',
+        icon: <Trash2 size={13} />,
+        danger: true,
+        onClick: () => onDeleteConnection(conn),
+      });
+      return items;
+    }
+
+    if (t.kind === 'database') {
+      const dbKey = `${t.conn.id}:${t.database}`;
+      const isExpanded = expandedDbs.has(dbKey);
+      const dbNode = trees[t.conn.id]?.databases.find((d) => d.name === t.database);
+      const items: MenuItem[] = [
+        {
+          label: isExpanded ? '收起数据库' : '展开数据库',
+          icon: isExpanded ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
+          onClick: () => toggleDb(t.conn.id, t.database, dbNode?.tablesLoaded),
+        },
+        {
+          label: '新建数据表',
+          icon: <Plus size={13} />,
+          onClick: () => onNewTable(t.conn, t.database),
+        },
+        {
+          label: '新建查询 (SQL)',
+          icon: <TerminalSquare size={13} />,
+          onClick: () => onNewSqlForConn(t.conn, t.database),
+        },
+        {
+          label: '导入数据 (CSV / SQL)',
+          icon: <Upload size={13} />,
+          dividerBefore: true,
+          onClick: () => onImportData(t.conn, t.database),
+        },
+        {
+          label: '导出数据 (CSV / JSON / SQL)',
+          icon: <Download size={13} />,
+          onClick: () => onExportData(t.conn, t.database),
+        },
+        {
+          label: '刷新表清单',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: true,
+          onClick: () => {
+            invalidateSchemasByPrefix(`${t.conn.id}:${t.database}:`);
+            void onLoadDatabaseTables(t.conn.id, t.database, true);
+          },
+        },
+      ];
+      if (
+        t.conn.driver === 'mysql' ||
+        t.conn.driver === 'postgres' ||
+        t.conn.driver === 'mssql'
+      ) {
+        items.push({
+          label: '删除数据库',
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => onDropDatabase(t.conn, t.database),
+        });
+      }
+      return items;
+    }
+
+    if (t.kind === 'folder') {
+      const isTables = t.folderKind === 'table';
+      const folderKey = `${t.conn.id}:${t.database}:${isTables ? 'tables' : 'views'}`;
+      const isOpen = categoryFolderOverrides[folderKey] ?? isTables;
+      const items: MenuItem[] = [
+        {
+          label: isOpen
+            ? isTables
+              ? '收起表列表'
+              : '收起视图列表'
+            : isTables
+              ? '展开表列表'
+              : '展开视图列表',
+          icon: isOpen ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
+          onClick: () => toggleCategoryFolder(folderKey, isOpen),
+        },
+      ];
+      if (isTables) {
+        items.push({
+          label: '新建数据表',
+          icon: <Plus size={13} />,
+          onClick: () => onNewTable(t.conn, t.database),
+        });
+      }
+      items.push({
+        label: '新建查询 (SQL)',
+        icon: <TerminalSquare size={13} />,
+        onClick: () => onNewSqlForConn(t.conn, t.database),
+      });
+      if (isTables) {
+        items.push({
+          label: '导入数据 (CSV / SQL)',
+          icon: <Upload size={13} />,
+          dividerBefore: true,
+          onClick: () => onImportData(t.conn, t.database),
+        });
+        items.push({
+          label: '导出数据 (CSV / JSON / SQL)',
+          icon: <Download size={13} />,
+          onClick: () => onExportData(t.conn, t.database),
+        });
+      }
+      items.push({
+        label: '刷新表清单',
+        icon: <RefreshCw size={13} />,
+        dividerBefore: true,
+        onClick: () => {
+          invalidateSchemasByPrefix(`${t.conn.id}:${t.database}:`);
+          void onLoadDatabaseTables(t.conn.id, t.database, true);
+        },
+      });
+      return items;
+    }
+
+    return [
+      {
+        label: t.tableKind === 'view' ? '打开视图' : '打开数据表',
+        icon: <Table2 size={13} />,
+        onClick: () => onOpenTableData(t.conn, t.database, t.tableName),
+      },
+      {
+        label: '设计表结构 / 查看 DDL',
+        icon: <Wrench size={13} />,
+        onClick: () => onOpenTableDesigner(t.conn, t.database, t.tableName),
+      },
+      {
+        label: '刷新表结构 (列/索引)',
+        icon: <RefreshCw size={13} />,
+        onClick: () => {
+          const tableKey = `${t.conn.id}:${t.database}:${t.tableName}`;
+          setExpandedTables((prev) => {
+            if (prev.has(tableKey)) return prev;
+            const next = new Set(prev);
+            next.add(tableKey);
+            return next;
+          });
+          setExpandedMetaFolders((prev) => {
+            const colsKey = `${tableKey}:cols`;
+            if (prev.has(colsKey)) return prev;
+            const next = new Set(prev);
+            next.add(colsKey);
+            return next;
+          });
+          void loadTableSchema(t.conn.id, t.database, t.tableName, true);
+        },
+      },
+      ...(t.tableKind === 'table'
+        ? [
+            {
+              label: '重命名表',
+              icon: <Edit3 size={13} />,
+              onClick: () => onRenameTable(t.conn, t.database, t.tableName),
+            },
+          ]
+        : []),
+      {
+        label: '新建查询 (SELECT)',
+        icon: <TerminalSquare size={13} />,
+        onClick: () =>
+          onNewSqlForConn(
+            t.conn,
+            t.database,
+            `SELECT *\nFROM ${t.tableName}\nLIMIT 100;`,
+          ),
+      },
+      ...(t.tableKind === 'table'
+        ? [
+            {
+              label: '导入数据到此表',
+              icon: <Upload size={13} />,
+              dividerBefore: true,
+              onClick: () => onImportData(t.conn, t.database, t.tableName),
+            },
+            {
+              label: '导出此表数据',
+              icon: <Download size={13} />,
+              onClick: () => onExportData(t.conn, t.database, t.tableName),
+            },
+          ]
+        : [
+            {
+              label: '导出视图数据',
+              icon: <Download size={13} />,
+              dividerBefore: true,
+              onClick: () => onExportData(t.conn, t.database, t.tableName),
+            },
+          ]),
+      {
+        label: t.tableKind === 'view' ? '删除视图' : '删除数据表',
+        icon: <Trash2 size={13} />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => onDropTable(t.conn, t.database, t.tableName, t.tableKind),
+      },
+    ];
+  }, [
+    ctxMenu,
+    trees,
+    connectedIds,
+    expandedConns,
+    expandedDbs,
+    categoryFolderOverrides,
+    invalidateSchemasByPrefix,
+    loadTableSchema,
+    toggleCategoryFolder,
+    onConnect,
+    onSelectConnection,
+    onNewDatabase,
+    onDropDatabase,
+    onDropTable,
+    onLoadDatabaseTables,
+    onNewSqlForConn,
+    onImportData,
+    onExportData,
+    onRefreshTree,
+    onDisconnect,
+    onEditConnection,
+    onDeleteConnection,
+    onNewTable,
+    onOpenTableData,
+    onOpenTableDesigner,
+    onRenameTable,
+  ]);
+
+  const hasFilter = filter.trim().length > 0;
+
+  const renderTableOrViewNode = (
+    conn: ConnectionConfig,
+    dbName: string,
+    tbl: TableObject,
+  ) => {
+    const isView = tbl.kind === 'view';
+    const isActiveTable = Boolean(
+      activeTab &&
+        activeTab.connectionId === conn.id &&
+        (activeTab.kind === 'data' ||
+          (activeTab.kind === 'designer' && !activeTab.isNewTable)) &&
+        activeTab.database === dbName &&
+        activeTab.tableName === tbl.name,
+    );
+    const tableKey = `${conn.id}:${dbName}:${tbl.name}`;
+    const isSelectedRow = selectedTreeTable === tableKey;
+    const isTableExpanded = expandedTables.has(tableKey);
+    const isLoadingSchema = loadingTableKeys.has(tableKey);
+    const schema = tableSchemas[tableKey];
+    const schemaError = tableSchemaErrors[tableKey];
+    const colsKey = `${tableKey}:cols`;
+    const idxKey = `${tableKey}:idx`;
+    const isColsExpanded = expandedMetaFolders.has(colsKey);
+    const isIdxExpanded = expandedMetaFolders.has(idxKey);
+
+    return (
+      <div key={tbl.name} className="space-y-0.5">
+        <div
+          data-ferro-ctx-target="true"
+          className={`tree-row flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg border text-xs cursor-pointer transition select-none ${
+            isActiveTable ? 'font-semibold' : ''
+          }`}
+          style={{
+            color: isActiveTable
+              ? 'var(--accent)'
+              : isSelectedRow
+                ? 'var(--text-primary)'
+                : 'var(--text-secondary)',
+            background: isActiveTable
+              ? 'var(--accent-soft)'
+              : isSelectedRow
+                ? 'var(--surface-active)'
+                : 'transparent',
+            borderColor: isActiveTable
+              ? 'var(--border-strong)'
+              : isSelectedRow
+                ? 'var(--border-color)'
+                : 'transparent',
+          }}
+          title={`${tbl.name}（单击选中，双击打开，展开可查看列与索引）`}
+          onClick={() => setSelectedTreeTable(tableKey)}
+          onDoubleClick={() => onOpenTableData(conn, dbName, tbl.name)}
+          onContextMenu={(e) =>
+            openContextMenu(e, {
+              kind: 'table',
+              conn,
+              database: dbName,
+              tableName: tbl.name,
+              tableKind: isView ? 'view' : 'table',
+            })
+          }
+        >
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleTableExpand(conn.id, dbName, tbl.name);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+              title={isTableExpanded ? '收起列与索引' : '展开列与索引'}
+            >
+              {isLoadingSchema ? (
+                <RefreshCw
+                  size={11}
+                  className="animate-spin shrink-0"
+                  style={{ color: 'var(--accent)' }}
+                />
+              ) : isTableExpanded ? (
+                <ChevronDown size={12} className="shrink-0" />
+              ) : (
+                <ChevronRight size={12} className="shrink-0" />
+              )}
+            </button>
+            {isView ? (
+              <Eye size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            ) : (
+              <Table2
+                size={12}
+                className="shrink-0"
+                style={{
+                  color: isActiveTable ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              />
+            )}
+            <span className={`truncate ${isActiveTable ? 'font-semibold' : 'font-medium'}`}>
+              {tbl.name}
+            </span>
+          </div>
+          {tbl.rowEstimate !== null && tbl.rowEstimate !== undefined && (
+            <span className="mono-num text-[11px] opacity-60 shrink-0">{tbl.rowEstimate}</span>
+          )}
+        </div>
+
+        {isTableExpanded && (
+          <div
+            className="pl-2.5 ml-2.5 border-l space-y-0.5"
+            style={{ borderColor: 'var(--border-color)' }}
+          >
+            {isLoadingSchema && !schema ? (
+              <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                加载表结构...
+              </div>
+            ) : schemaError && !schema ? (
+              <div
+                className="px-2 py-1 text-[11px] flex items-center justify-between gap-2"
+                style={{ color: 'var(--danger)' }}
+              >
+                <span className="truncate" title={schemaError}>
+                  加载失败
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void loadTableSchema(conn.id, dbName, tbl.name, true);
+                  }}
+                  className="underline shrink-0 cursor-pointer"
+                >
+                  重试
+                </button>
+              </div>
+            ) : schema ? (
+              <>
+                {/* 列 */}
+                <div>
+                  <div
+                    className="tree-row flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer transition select-none"
+                    style={{ color: 'var(--text-secondary)' }}
+                    onClick={() => toggleMetaFolder(colsKey)}
+                    title={isColsExpanded ? '收起列清单' : '展开列清单'}
+                  >
+                    {isColsExpanded ? (
+                      <ChevronDown size={11} className="shrink-0 opacity-75" />
+                    ) : (
+                      <ChevronRight size={11} className="shrink-0 opacity-75" />
+                    )}
+                    <Columns3 size={11} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span className="font-medium flex-1 truncate">列</span>
+                    <span className="mono-num text-[10px] opacity-55 shrink-0">
+                      {schema.columns.length}
+                    </span>
+                  </div>
+
+                  {isColsExpanded && (
+                    <div
+                      className="pl-2.5 ml-2 border-l space-y-0.5 mt-0.5"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      {schema.columns.length === 0 ? (
+                        <div
+                          className="px-1.5 py-0.5 text-[10px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          暂无字段
+                        </div>
+                      ) : (
+                        schema.columns.map((col) => {
+                          const typeText = col.length
+                            ? `${col.dataType}(${col.length})`
+                            : col.dataType;
+                          const tipParts = [
+                            `${col.name} : ${typeText}`,
+                            col.isPrimaryKey ? '主键 (PK)' : null,
+                            col.nullable ? 'NULL' : 'NOT NULL',
+                            col.defaultValue ? `DEFAULT ${col.defaultValue}` : null,
+                            col.comment ? `备注: ${col.comment}` : null,
+                            '单击复制字段名，双击打开表结构设计器',
+                          ].filter(Boolean);
+                          return (
+                            <div
+                              key={col.name}
+                              className="tree-row flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer transition select-none"
+                              style={{ color: 'var(--text-secondary)' }}
+                              title={tipParts.join(' · ')}
+                              onClick={() => {
+                                void copyTextToClipboard(col.name).then((ok) => {
+                                  if (ok) onNotify?.(`已复制字段名: ${col.name}`);
+                                });
+                              }}
+                              onDoubleClick={() => onOpenTableDesigner(conn, dbName, tbl.name)}
+                            >
+                              <div className="flex items-center gap-1 min-w-0 flex-1">
+                                {col.isPrimaryKey ? (
+                                  <KeyRound
+                                    size={10}
+                                    className="shrink-0"
+                                    style={{ color: '#f59e0b' }}
+                                  />
+                                ) : (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0 opacity-45"
+                                    style={{ background: 'var(--text-muted)' }}
+                                  />
+                                )}
+                                <span className="font-mono truncate">{col.name}</span>
+                              </div>
+                              <span className="font-mono text-[10px] opacity-55 truncate max-w-[78px] shrink-0">
+                                {typeText}
+                              </span>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* 索引（视图不展示索引） */}
+                {!isView && (
+                  <div>
+                    <div
+                      className="tree-row flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer transition select-none"
+                      style={{ color: 'var(--text-secondary)' }}
+                      onClick={() => toggleMetaFolder(idxKey)}
+                      title={isIdxExpanded ? '收起索引清单' : '展开索引清单'}
+                    >
+                      {isIdxExpanded ? (
+                        <ChevronDown size={11} className="shrink-0 opacity-75" />
+                      ) : (
+                        <ChevronRight size={11} className="shrink-0 opacity-75" />
+                      )}
+                      <ListTree
+                        size={11}
+                        className="shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      />
+                      <span className="font-medium flex-1 truncate">索引</span>
+                      <span className="mono-num text-[10px] opacity-55 shrink-0">
+                        {schema.indexes.length}
+                      </span>
+                    </div>
+
+                    {isIdxExpanded && (
+                      <div
+                        className="pl-2.5 ml-2 border-l space-y-0.5 mt-0.5"
+                        style={{ borderColor: 'var(--border-color)' }}
+                      >
+                        {schema.indexes.length === 0 ? (
+                          <div
+                            className="px-1.5 py-0.5 text-[10px]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            暂无索引
+                          </div>
+                        ) : (
+                          schema.indexes.map((idx) => {
+                            const isPrimaryIdx = idx.name.toUpperCase() === 'PRIMARY';
+                            const colsText = idx.columns.join(', ');
+                            const tip = `${idx.name} (${colsText}) · ${
+                              isPrimaryIdx
+                                ? 'PRIMARY'
+                                : idx.isUnique
+                                  ? 'UNIQUE'
+                                  : 'INDEX'
+                            }${idx.method ? ` · ${idx.method}` : ''}\n单击复制索引名，双击打开表结构设计器`;
+                            return (
+                              <div
+                                key={idx.name}
+                                className="tree-row flex items-center justify-between gap-1 px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer transition select-none"
+                                style={{ color: 'var(--text-secondary)' }}
+                                title={tip}
+                                onClick={() => {
+                                  void copyTextToClipboard(idx.name).then((ok) => {
+                                    if (ok) onNotify?.(`已复制索引名: ${idx.name}`);
+                                  });
+                                }}
+                                onDoubleClick={() => onOpenTableDesigner(conn, dbName, tbl.name)}
+                              >
+                                <div className="flex items-center gap-1 min-w-0 flex-1">
+                                  <KeyRound
+                                    size={10}
+                                    className="shrink-0"
+                                    style={{
+                                      color: isPrimaryIdx
+                                        ? '#f59e0b'
+                                        : idx.isUnique
+                                          ? 'var(--accent)'
+                                          : 'var(--text-muted)',
+                                    }}
+                                  />
+                                  <span className="font-mono truncate">{idx.name}</span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {(isPrimaryIdx || idx.isUnique) && (
+                                    <span
+                                      className="font-mono text-[9px] px-1 rounded font-bold"
+                                      style={{
+                                        background: isPrimaryIdx
+                                          ? 'rgba(245, 158, 11, 0.16)'
+                                          : 'var(--accent-soft)',
+                                        color: isPrimaryIdx ? '#f59e0b' : 'var(--accent)',
+                                      }}
+                                    >
+                                      {isPrimaryIdx ? 'PK' : 'UQ'}
+                                    </span>
+                                  )}
+                                  {colsText && (
+                                    <span className="font-mono text-[10px] opacity-55 truncate max-w-[60px]">
+                                      ({colsText})
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <aside className="island-card w-[285px] shrink-0 flex flex-col min-h-0 overflow-hidden">
+      <div className="p-3 border-b space-y-2.5" style={{ borderColor: 'var(--border-color)' }}>
+        <div className="flex items-center justify-between">
+          <span
+            className="text-xs font-bold tracking-wider uppercase"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            连接与对象树
+          </span>
+          <span className="mono-num text-xs" style={{ color: 'var(--text-muted)' }}>
+            {connections.length} 连接
+          </span>
+        </div>
+
+        <div className="relative">
+          <input
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="搜索连接、库、数据表..."
+            className="input-ferro w-full pl-8"
+          />
+          <Search
+            size={14}
+            className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            style={{ color: 'var(--text-muted)' }}
+          />
+        </div>
+      </div>
+
+      <div
+        className="flex-1 overflow-y-auto nice-scroll p-2.5 space-y-4"
+        onScroll={() => ctxMenu && setCtxMenu(null)}
+      >
+        {grouped.length === 0 && (
+          <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+            暂无匹配的连接或表对象
+          </div>
+        )}
+
+        {grouped.map(([groupName, items]) => (
+          <div key={groupName} className="space-y-1">
+            <div
+              className="px-2 text-xs font-bold uppercase tracking-wider"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {groupName}
+            </div>
+
+            {items.map((conn) => {
+              const isConnected = connectedIds.has(conn.id);
+              const isConnecting = connectingId === conn.id;
+              const isActive = activeConnId === conn.id;
+              const isExpanded = hasFilter ? isConnected : expandedConns.has(conn.id);
+              const tree = trees[conn.id];
+              const q = filter.trim().toLowerCase();
+              const hasActiveTable = Boolean(
+                activeTab &&
+                  activeTab.connectionId === conn.id &&
+                  (activeTab.kind === 'data' ||
+                    (activeTab.kind === 'designer' && !activeTab.isNewTable)) &&
+                  activeTab.tableName,
+              );
+              const hasActiveRedisDb = Boolean(
+                activeTab && activeTab.connectionId === conn.id && activeTab.kind === 'redis',
+              );
+              const hasActiveDbOverview = Boolean(
+                activeTab && activeTab.connectionId === conn.id && activeTab.kind === 'db-overview',
+              );
+              const isActiveConnOverview = Boolean(
+                activeTab &&
+                  activeTab.connectionId === conn.id &&
+                  activeTab.kind === 'conn-overview',
+              );
+              const showConnHighlight =
+                isActiveConnOverview ||
+                (isActive && !hasActiveDbOverview && !hasActiveTable && !hasActiveRedisDb);
+
+              return (
+                <div key={conn.id} className="space-y-1">
+                  {/* Single-line clean connection row; chevron expands/collapses; row click connects or opens DB overview */}
+                  <div
+                    data-ferro-ctx-target="true"
+                    className="rounded-xl px-2 py-2 border transition cursor-pointer flex items-center justify-between gap-1.5"
+                    style={{
+                      background: showConnHighlight ? 'var(--surface-active)' : 'transparent',
+                      borderColor: showConnHighlight ? 'var(--border-strong)' : 'transparent',
+                    }}
+                    title={`${conn.name}（点击打开所有数据库概览，右键查看更多操作）`}
+                    onClick={() => {
+                      if (!isConnected) {
+                        onConnect(conn);
+                      } else {
+                        onSelectConnection(conn.id);
+                        onOpenConnectionOverview(conn);
+                      }
+                    }}
+                    onContextMenu={(e) => openContextMenu(e, { kind: 'connection', conn })}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isConnected) toggleConn(conn.id);
+                          else onConnect(conn);
+                        }}
+                        className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={isConnected && isExpanded ? '收起对象树' : '展开对象树'}
+                      >
+                        {isConnected && isExpanded ? (
+                          <ChevronDown size={14} />
+                        ) : (
+                          <ChevronRight size={14} />
+                        )}
+                      </button>
+                      <span
+                        className={`led-dot ${
+                          isConnecting
+                            ? 'led-warn'
+                            : isConnected
+                              ? 'led-ok'
+                              : 'opacity-30 bg-current'
+                        }`}
+                      />
+                      <DriverBadge driver={conn.driver} />
+                      <span className="text-xs font-semibold truncate">{conn.name}</span>
+                    </div>
+
+                    {conn.env === 'prod' && (
+                      <span
+                        className="font-mono text-xs px-1 rounded font-bold shrink-0"
+                        style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+                      >
+                        PROD
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Child databases & tables (collapsed when connection is collapsed) */}
+                  {isConnected && isExpanded && tree && conn.driver !== 'redis' && (
+                    <div
+                      className="pl-3 ml-3 border-l space-y-1"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      {tree.databases.map((db) => {
+                        const dbKey = `${conn.id}:${db.name}`;
+                        const isLoadingDb = loadingDbKeys.has(dbKey);
+                        const dbMatches = db.name.toLowerCase().includes(q);
+                        const connMatches = conn.name.toLowerCase().includes(q);
+                        const matchingTables = hasFilter
+                          ? db.tables.filter((t) => t.name.toLowerCase().includes(q))
+                          : db.tables;
+                        const isDbExpanded =
+                          expandedDbs.has(dbKey) || (hasFilter && matchingTables.length > 0);
+                        const tables =
+                          hasFilter && !dbMatches && !connMatches ? matchingTables : db.tables;
+
+                        if (hasFilter && !dbMatches && !connMatches && matchingTables.length === 0) {
+                          return null;
+                        }
+
+                        const isActiveDbOverview = Boolean(
+                          activeTab?.kind === 'db-overview' &&
+                            activeTab.connectionId === conn.id &&
+                            activeTab.database === db.name,
+                        );
+                        const activeOverviewFilter = isActiveDbOverview
+                          ? (activeTab?.overviewKindFilter ?? 'all')
+                          : null;
+                        const tableItems = tables.filter((t) => t.kind !== 'view');
+                        const viewItems = tables.filter((t) => t.kind === 'view');
+
+                        const categoryFolders: Array<{
+                          folderKind: 'table' | 'view';
+                          key: string;
+                          label: string;
+                          emptyText: string;
+                          items: TableObject[];
+                          isOpen: boolean;
+                          isActiveFolder: boolean;
+                        }> = [
+                          {
+                            folderKind: 'table',
+                            key: `${dbKey}:tables`,
+                            label: '表',
+                            emptyText: '暂无数据表',
+                            items: tableItems,
+                            isOpen:
+                              hasFilter && tableItems.length > 0
+                                ? true
+                                : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
+                            isActiveFolder: activeOverviewFilter === 'table',
+                          },
+                          {
+                            folderKind: 'view',
+                            key: `${dbKey}:views`,
+                            label: '视图',
+                            emptyText: '暂无视图',
+                            items: viewItems,
+                            isOpen:
+                              hasFilter && viewItems.length > 0
+                                ? true
+                                : (categoryFolderOverrides[`${dbKey}:views`] ?? false),
+                            isActiveFolder: activeOverviewFilter === 'view',
+                          },
+                        ];
+
+                        return (
+                          <div key={db.name} className="space-y-0.5">
+                            <div
+                              data-ferro-ctx-target="true"
+                              className={`tree-row flex items-center gap-1.5 px-1.5 py-1 rounded-lg border text-xs cursor-pointer transition ${
+                                activeOverviewFilter === 'all' ? 'font-bold' : 'font-semibold'
+                              }`}
+                              style={{
+                                color:
+                                  activeOverviewFilter === 'all'
+                                    ? 'var(--accent)'
+                                    : 'var(--text-secondary)',
+                                background:
+                                  activeOverviewFilter === 'all'
+                                    ? 'var(--accent-soft)'
+                                    : 'transparent',
+                                borderColor:
+                                  activeOverviewFilter === 'all'
+                                    ? 'var(--border-strong)'
+                                    : 'transparent',
+                              }}
+                              title={`点击打开 ${db.name} 数据表概览`}
+                              onClick={() => onOpenDatabaseOverview(conn, db.name, 'all')}
+                              onContextMenu={(e) =>
+                                openContextMenu(e, { kind: 'database', conn, database: db.name })
+                              }
+                            >
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleDb(conn.id, db.name, db.tablesLoaded);
+                                }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                                title={isDbExpanded ? '收起数据库对象' : '展开数据库对象'}
+                              >
+                                {isLoadingDb ? (
+                                  <RefreshCw
+                                    size={12}
+                                    className="animate-spin shrink-0"
+                                    style={{ color: 'var(--accent)' }}
+                                  />
+                                ) : isDbExpanded ? (
+                                  <ChevronDown size={13} className="shrink-0" />
+                                ) : (
+                                  <ChevronRight size={13} className="shrink-0" />
+                                )}
+                              </button>
+                              <Database size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span className="truncate flex-1">{db.name}</span>
+                              {db.tablesLoaded !== false && db.tables.length > 0 && (
+                                <span className="mono-num text-[11px] opacity-55 shrink-0">
+                                  {db.tables.length}
+                                </span>
+                              )}
+                            </div>
+
+                            {isDbExpanded && (
+                              <div className="pl-2.5 space-y-0.5">
+                                {isLoadingDb && tables.length === 0 ? (
+                                  <div
+                                    className="px-2 py-1 text-[11px]"
+                                    style={{ color: 'var(--text-muted)' }}
+                                  >
+                                    加载表清单...
+                                  </div>
+                                ) : (
+                                  categoryFolders.map((folder) => {
+                                    if (
+                                      hasFilter &&
+                                      !dbMatches &&
+                                      !connMatches &&
+                                      folder.items.length === 0
+                                    ) {
+                                      return null;
+                                    }
+                                    return (
+                                      <div key={folder.key} className="space-y-0.5">
+                                        <div
+                                          data-ferro-ctx-target="true"
+                                          className={`tree-row flex items-center gap-1 px-1.5 py-0.5 rounded-lg border text-xs cursor-pointer transition select-none ${
+                                            folder.isActiveFolder ? 'font-semibold' : 'font-medium'
+                                          }`}
+                                          style={{
+                                            color: folder.isActiveFolder
+                                              ? 'var(--accent)'
+                                              : 'var(--text-secondary)',
+                                            background: folder.isActiveFolder
+                                              ? 'var(--accent-soft)'
+                                              : 'transparent',
+                                            borderColor: folder.isActiveFolder
+                                              ? 'var(--border-strong)'
+                                              : 'transparent',
+                                          }}
+                                          title={`点击查看 ${db.name} 的全部${folder.label}`}
+                                          onClick={() =>
+                                            onOpenDatabaseOverview(
+                                              conn,
+                                              db.name,
+                                              folder.folderKind,
+                                            )
+                                          }
+                                          onContextMenu={(e) =>
+                                            openContextMenu(e, {
+                                              kind: 'folder',
+                                              conn,
+                                              database: db.name,
+                                              folderKind: folder.folderKind,
+                                            })
+                                          }
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              toggleCategoryFolder(folder.key, folder.isOpen);
+                                            }}
+                                            onDoubleClick={(e) => e.stopPropagation()}
+                                            className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                                            title={
+                                              folder.isOpen
+                                                ? `收起${folder.label}`
+                                                : `展开${folder.label}`
+                                            }
+                                          >
+                                            {folder.isOpen ? (
+                                              <ChevronDown size={12} className="shrink-0" />
+                                            ) : (
+                                              <ChevronRight size={12} className="shrink-0" />
+                                            )}
+                                          </button>
+                                          {folder.folderKind === 'view' ? (
+                                            <Eye
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{ color: 'var(--accent)' }}
+                                            />
+                                          ) : (
+                                            <Table2
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{
+                                                color: folder.isActiveFolder
+                                                  ? 'var(--accent)'
+                                                  : 'var(--text-muted)',
+                                              }}
+                                            />
+                                          )}
+                                          <span className="truncate flex-1">{folder.label}</span>
+                                          {db.tablesLoaded !== false && (
+                                            <span className="mono-num text-[11px] opacity-55 shrink-0">
+                                              {folder.items.length}
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        {folder.isOpen && (
+                                          <div
+                                            className="pl-2 ml-2.5 border-l space-y-0.5"
+                                            style={{ borderColor: 'var(--border-color)' }}
+                                          >
+                                            {folder.items.length === 0 &&
+                                            db.tablesLoaded !== false ? (
+                                              <div
+                                                className="px-2 py-0.5 text-[11px]"
+                                                style={{ color: 'var(--text-muted)' }}
+                                              >
+                                                {folder.emptyText}
+                                              </div>
+                                            ) : (
+                                              folder.items.map((tbl) =>
+                                                renderTableOrViewNode(conn, db.name, tbl),
+                                              )
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {isConnected && isExpanded && conn.driver === 'redis' && (
+                    <div
+                      className="pl-3 ml-3 border-l space-y-0.5"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      {(tree?.databases?.length
+                        ? tree.databases.map((d) => d.name)
+                        : [`db${conn.database?.replace(/^db/i, '') || '0'}`]
+                      )
+                        .filter(
+                          (dbName) =>
+                            !hasFilter ||
+                            dbName.toLowerCase().includes(q) ||
+                            conn.name.toLowerCase().includes(q),
+                        )
+                        .map((dbName) => {
+                          const isActiveRedisDb = Boolean(
+                            activeTab?.kind === 'redis' &&
+                              activeTab.connectionId === conn.id &&
+                              (activeTab.database ?? 'db0') === dbName,
+                          );
+                          return (
+                            <div
+                              key={dbName}
+                              className={`tree-row flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs cursor-pointer transition ${
+                                isActiveRedisDb ? 'font-semibold' : 'font-medium'
+                              }`}
+                              style={{
+                                color: isActiveRedisDb
+                                  ? 'var(--accent)'
+                                  : 'var(--text-secondary)',
+                                background: isActiveRedisDb
+                                  ? 'var(--accent-soft)'
+                                  : 'transparent',
+                                borderColor: isActiveRedisDb
+                                  ? 'var(--border-strong)'
+                                  : 'transparent',
+                              }}
+                              onClick={() => onOpenRedisDb(conn, dbName)}
+                              title={`打开 Redis ${dbName}`}
+                            >
+                              <Database
+                                size={12}
+                                className="shrink-0"
+                                style={{ color: 'var(--accent)' }}
+                              />
+                              <span className="truncate flex-1">{dbName}</span>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+
+      <div
+        className="px-3 py-2 border-t flex items-center justify-between text-xs"
+        style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+      >
+        <span className="flex items-center gap-1.5">
+          <span className="led-dot led-ok" />
+          <span>Rust 5 引擎内核</span>
+        </span>
+        <span className="mono-num">AES-256-GCM</span>
+      </div>
+
+      {/* Right-Click Context Menu Portal (inside .ferro-shell so theme CSS vars apply) */}
+      {ctxMenu &&
+        createPortal(
+          <div
+            className="fixed z-50 w-48 rounded-xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+            style={{
+              left: ctxMenu.x,
+              top: ctxMenu.y,
+              background: 'var(--surface-elevated)',
+              color: 'var(--text-primary)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 18px 40px -10px rgba(0, 0, 0, 0.55), var(--island-shadow)',
+              backdropFilter: 'blur(20px)',
+              WebkitBackdropFilter: 'blur(20px)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {menuItems.map((item, idx) => (
+              <React.Fragment key={idx}>
+                {item.dividerBefore && (
+                  <div
+                    className="my-1 border-t"
+                    style={{ borderColor: 'var(--border-color)' }}
+                  />
+                )}
+                <button
+                  type="button"
+                  disabled={item.disabled}
+                  title={item.title}
+                  onClick={() => {
+                    if (item.disabled) return;
+                    setCtxMenu(null);
+                    item.onClick();
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer transition font-medium disabled:opacity-45 disabled:cursor-not-allowed"
+                  style={{
+                    color: item.danger ? 'var(--danger)' : 'var(--text-primary)',
+                    background: 'transparent',
+                  }}
+                  onMouseEnter={(e) => {
+                    if (item.disabled) return;
+                    e.currentTarget.style.background = item.danger
+                      ? 'var(--danger-soft)'
+                      : 'var(--surface-hover)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'transparent';
+                  }}
+                >
+                  <span style={{ color: item.danger ? 'var(--danger)' : 'var(--text-secondary)' }}>
+                    {item.icon}
+                  </span>
+                  <span>{item.label}</span>
+                </button>
+              </React.Fragment>
+            ))}
+          </div>,
+          document.querySelector('.ferro-shell') ?? document.body,
+        )}
+    </aside>
+  );
+};

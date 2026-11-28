@@ -1,0 +1,1220 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionKeymap,
+} from '@codemirror/autocomplete';
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { MSSQL, MySQL, PostgreSQL, SQLite, StandardSQL, sql } from '@codemirror/lang-sql';
+import { HighlightStyle, bracketMatching, syntaxHighlighting } from '@codemirror/language';
+import { EditorState, Compartment } from '@codemirror/state';
+import {
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+  placeholder,
+} from '@codemirror/view';
+import { tags } from '@lezer/highlight';
+import { Database, Download, Play, Sparkles, Trash2 } from 'lucide-react';
+import { api } from '../api/tauri';
+import { DriverBadge } from './DriverBadge';
+import { FerroSelect } from './FerroSelect';
+import { useColumnResize } from '../utils/useColumnResize';
+import {
+  createContextualSqlCompletionSource,
+  extractAllDocumentTableRefs,
+  resolveSchemaTableKey,
+  type TableColumnInfo,
+} from '../utils/sqlCompletion';
+import type {
+  CapsuleMetrics,
+  ConnectionConfig,
+  ExportResultSnapshot,
+  ObjectTree,
+  QueryHistoryEntry,
+  QueryResult,
+  ThemePolarity,
+} from '../types/ferro';
+
+interface SqlWorkbenchViewProps {
+  tabId: string;
+  conn: ConnectionConfig;
+  connections: ConnectionConfig[];
+  connectedIds: Set<string>;
+  connectingId: string | null;
+  database?: string;
+  initialSql?: string;
+  objectTree?: ObjectTree;
+  polarity: ThemePolarity;
+  onChangeTarget: (tabId: string, nextConnId: string, nextDatabase?: string) => void;
+  onConnectConn: (conn: ConnectionConfig) => void;
+  onSqlChange?: (tabId: string, sql: string) => void;
+  onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
+  onOpenExportResult: (snapshot: ExportResultSnapshot) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+const DARK_HIGHLIGHT = HighlightStyle.define([
+  { tag: tags.keyword, color: '#7dd3fc', fontWeight: '700' },
+  { tag: [tags.function(tags.variableName), tags.standard(tags.name)], color: '#67e8f9', fontWeight: '600' },
+  { tag: tags.string, color: '#6ee7b7' },
+  { tag: tags.number, color: '#f0abfc' },
+  { tag: tags.comment, color: '#7688aa', fontStyle: 'italic' },
+  { tag: tags.operator, color: '#93c5fd' },
+  { tag: tags.punctuation, color: '#a8b8d8' },
+]);
+
+const LIGHT_HIGHLIGHT = HighlightStyle.define([
+  { tag: tags.keyword, color: '#1d4ed8', fontWeight: '700' },
+  { tag: [tags.function(tags.variableName), tags.standard(tags.name)], color: '#0284c7', fontWeight: '600' },
+  { tag: tags.string, color: '#047857' },
+  { tag: tags.number, color: '#9333ea' },
+  { tag: tags.comment, color: '#64748b', fontStyle: 'italic' },
+  { tag: tags.operator, color: '#2563eb' },
+  { tag: tags.punctuation, color: '#475569' },
+]);
+
+function makeEditorTheme(polarity: ThemePolarity) {
+  return EditorView.theme(
+    {
+      '&': {
+        height: '100%',
+        fontSize: '13px',
+        fontFamily: 'var(--font-mono)',
+        backgroundColor: 'transparent',
+        color: 'var(--text-primary)',
+      },
+      '.cm-scroller': {
+        overflow: 'auto',
+        lineHeight: '1.6',
+      },
+      '.cm-content': {
+        padding: '10px 0',
+        caretColor: 'var(--accent)',
+      },
+      '.cm-gutters': {
+        backgroundColor: 'var(--island-bg)',
+        color: 'var(--text-muted)',
+        borderRight: '1px solid var(--border-color)',
+        minWidth: '42px',
+      },
+      '.cm-activeLine': {
+        backgroundColor:
+          polarity === 'dark' ? 'rgba(255,255,255,0.035)' : 'rgba(15,23,42,0.035)',
+      },
+      '.cm-activeLineGutter': {
+        backgroundColor:
+          polarity === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.06)',
+        color: 'var(--text-primary)',
+      },
+      '.cm-selectionBackground, ::selection': {
+        backgroundColor: 'var(--accent-soft) !important',
+      },
+      '.cm-placeholder': {
+        color: 'var(--text-muted)',
+        fontStyle: 'italic',
+      },
+      '.cm-tooltip': {
+        border: 'none',
+        backgroundColor: 'transparent',
+      },
+      '.cm-tooltip.cm-tooltip-autocomplete': {
+        backgroundColor: 'var(--surface-elevated)',
+        border: '1px solid var(--border-strong)',
+        borderRadius: '10px',
+        boxShadow:
+          polarity === 'dark'
+            ? '0 16px 36px -8px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255,255,255,0.06)'
+            : '0 12px 28px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06)',
+        backdropFilter: 'blur(14px)',
+        overflow: 'hidden',
+        padding: '4px',
+        marginTop: '4px',
+        minWidth: '220px',
+        maxWidth: '420px',
+        color: 'var(--text-primary)',
+      },
+      '.cm-tooltip.cm-tooltip-autocomplete > ul': {
+        fontFamily: 'var(--font-mono)',
+        fontSize: '12.5px',
+        minWidth: '240px',
+        maxHeight: '240px',
+        padding: '0',
+        margin: '0',
+        listStyle: 'none',
+        overflowY: 'auto',
+        scrollbarWidth: 'thin',
+      },
+      '.cm-tooltip.cm-tooltip-autocomplete > ul > li': {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        padding: '5px 9px',
+        borderRadius: '7px',
+        lineHeight: '1.45',
+        margin: '1px 0',
+        cursor: 'pointer',
+        color: 'var(--text-primary)',
+        transition: 'background-color 100ms ease, color 100ms ease',
+      },
+      '.cm-tooltip.cm-tooltip-autocomplete > ul > li:hover:not([aria-selected])': {
+        backgroundColor: 'var(--surface-hover)',
+      },
+      '.cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]': {
+        backgroundColor: 'var(--accent-soft)',
+        color: 'var(--accent)',
+        fontWeight: '600',
+      },
+      '.cm-completionIcon': {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        boxSizing: 'border-box',
+        width: '28px',
+        height: '18px',
+        borderRadius: '5px',
+        padding: '0',
+        marginRight: '0',
+        flexShrink: '0',
+        opacity: '1',
+        fontSize: '9.5px',
+        fontWeight: '700',
+        fontFamily: 'var(--font-mono)',
+        letterSpacing: '0.02em',
+        backgroundColor: 'var(--surface-hover)',
+        color: 'var(--text-muted)',
+      },
+      '.cm-completionIcon::after': {
+        content: '"•"',
+      },
+      '.cm-completionIcon-keyword': {
+        backgroundColor: 'var(--accent-soft)',
+        color: 'var(--accent)',
+      },
+      '.cm-completionIcon-keyword::after': {
+        content: '"KW"',
+      },
+      '.cm-completionIcon-type, .cm-completionIcon-class': {
+        backgroundColor: 'var(--success-soft)',
+        color: 'var(--success)',
+      },
+      '.cm-completionIcon-type::after, .cm-completionIcon-class::after': {
+        content: '"TBL"',
+      },
+      '.cm-completionIcon-property': {
+        backgroundColor: 'var(--warning-soft)',
+        color: 'var(--warning)',
+      },
+      '.cm-completionIcon-property::after': {
+        content: '"COL"',
+      },
+      '.cm-completionIcon-function': {
+        backgroundColor: 'var(--danger-soft)',
+        color: 'var(--danger)',
+      },
+      '.cm-completionIcon-function::after': {
+        content: '"FN"',
+      },
+      '.cm-completionIcon-namespace': {
+        backgroundColor: 'var(--surface-active)',
+        color: 'var(--text-secondary)',
+      },
+      '.cm-completionIcon-namespace::after': {
+        content: '"DB"',
+      },
+      '.cm-completionIcon-constant, .cm-completionIcon-variable': {
+        backgroundColor: 'var(--surface-active)',
+        color: 'var(--text-secondary)',
+      },
+      '.cm-completionIcon-constant::after, .cm-completionIcon-variable::after': {
+        content: '"VAL"',
+      },
+      '.cm-completionIcon-text': {
+        backgroundColor: 'var(--surface-active)',
+        color: 'var(--text-secondary)',
+      },
+      '.cm-completionIcon-text::after': {
+        content: '"TXT"',
+        fontSize: '9.5px',
+      },
+      '.cm-completionLabel': {
+        flex: '1 1 auto',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      '.cm-completionMatchedText': {
+        textDecoration: 'none',
+        fontWeight: '700',
+        color: 'var(--accent)',
+      },
+      '.cm-completionDetail': {
+        marginLeft: 'auto',
+        paddingLeft: '10px',
+        fontSize: '11px',
+        fontStyle: 'normal',
+        color: 'var(--text-muted)',
+        opacity: '0.85',
+        flexShrink: '0',
+      },
+      '.cm-tooltip.cm-completionInfo': {
+        backgroundColor: 'var(--surface-elevated)',
+        border: '1px solid var(--border-strong)',
+        borderRadius: '10px',
+        boxShadow: 'var(--island-shadow)',
+        padding: '8px 10px',
+        fontSize: '12px',
+        color: 'var(--text-secondary)',
+      },
+    },
+    { dark: polarity === 'dark' },
+  );
+}
+
+export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
+  tabId,
+  conn,
+  connections,
+  connectedIds,
+  connectingId,
+  database,
+  initialSql,
+  objectTree,
+  polarity,
+  onChangeTarget,
+  onConnectConn,
+  onSqlChange,
+  onMetricsChange,
+  onOpenExportResult,
+  onNotify,
+}) => {
+  const defaultQuery = useMemo(() => initialSql ?? '', [initialSql]);
+
+  const [sqlText, setSqlText] = useState(defaultQuery);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<QueryResult | null>(null);
+  const [activeStmtIdx, setActiveStmtIdx] = useState(0);
+  const [previewLimit, setPreviewLimit] = useState(500);
+  const [messages, setMessages] = useState<string[]>([
+    'SQL 工作台就绪 — 支持方言高亮、表名/字段自动补全与执行历史记录。',
+  ]);
+  const [historyList, setHistoryList] = useState<QueryHistoryEntry[]>([]);
+  const [subTab, setSubTab] = useState<'results' | 'messages' | 'history'>('results');
+  const [schemaMap, setSchemaMap] = useState<Record<string, string[]>>({});
+  const [editorHeight, setEditorHeight] = useState(220);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const schemaDetailsRef = useRef<Record<string, TableColumnInfo[]>>({});
+  const loadedSchemasRef = useRef<Record<string, TableColumnInfo[]>>({});
+  const contextualCompletionSourceRef = useRef(
+    createContextualSqlCompletionSource(() => schemaDetailsRef.current),
+  );
+
+  const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const themeCompartment = useRef(new Compartment());
+  const sqlCompartment = useRef(new Compartment());
+  const runRef = useRef<() => void>(() => {});
+  const runTokenRef = useRef(0);
+  const activeQueryIdRef = useRef<string | null>(null);
+  const onSqlChangeRef = useRef(onSqlChange);
+  onSqlChangeRef.current = onSqlChange;
+  const tabIdRef = useRef(tabId);
+  tabIdRef.current = tabId;
+
+  // Load schema columns for autocomplete from object tree
+  useEffect(() => {
+    let cancelled = false;
+    async function loadAutocompleteSchema() {
+      const dbNode =
+        objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
+      if (!dbNode || dbNode.tables.length === 0) {
+        if (!cancelled) {
+          schemaDetailsRef.current = {};
+          setSchemaMap({});
+        }
+        return;
+      }
+
+      const nextMap: Record<string, string[]> = {};
+      const nextDetails: Record<string, TableColumnInfo[]> = {};
+      for (const t of dbNode.tables) {
+        const cacheKey = `${conn.id}\0${dbNode.name}\0${t.name}`;
+        const cached = loadedSchemasRef.current[cacheKey];
+        nextMap[t.name] = cached ? cached.map((c) => c.name) : [];
+        if (cached) nextDetails[t.name] = cached;
+      }
+
+      const topTables = dbNode.tables.slice(0, 15);
+      await Promise.all(
+        topTables.map(async (t) => {
+          const cacheKey = `${conn.id}\0${dbNode.name}\0${t.name}`;
+          if (loadedSchemasRef.current[cacheKey]) return;
+          try {
+            const sch = await api.getTableSchema(conn.id, dbNode.name, t.name);
+            const infos: TableColumnInfo[] = sch.columns.map((c) => ({
+              name: c.name,
+              dataType: c.dataType,
+              comment: c.comment,
+            }));
+            loadedSchemasRef.current[cacheKey] = infos;
+            nextMap[t.name] = infos.map((c) => c.name);
+            nextDetails[t.name] = infos;
+          } catch {
+            nextMap[t.name] = [];
+          }
+        }),
+      );
+      if (!cancelled) {
+        schemaDetailsRef.current = nextDetails;
+        setSchemaMap(nextMap);
+      }
+    }
+    loadAutocompleteSchema();
+    return () => {
+      cancelled = true;
+    };
+  }, [conn.id, database, objectTree]);
+
+  // On-demand schema loader for tables referenced anywhere in the SQL editor
+  useEffect(() => {
+    const dbNode =
+      objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
+    if (!dbNode || dbNode.tables.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const refs = extractAllDocumentTableRefs(sqlText);
+      if (refs.length === 0) return;
+
+      const availableNames = dbNode.tables.map((t) => t.name);
+      const missingTables: string[] = [];
+      for (const ref of refs) {
+        const resolved = resolveSchemaTableKey(ref.table, availableNames);
+        if (!resolved) continue;
+        const cacheKey = `${conn.id}\0${dbNode.name}\0${resolved}`;
+        if (!loadedSchemasRef.current[cacheKey] && !missingTables.includes(resolved)) {
+          missingTables.push(resolved);
+          if (missingTables.length >= 8) break;
+        }
+      }
+
+      if (missingTables.length === 0) return;
+
+      const fetchedEntries: Array<[string, TableColumnInfo[]]> = [];
+      await Promise.all(
+        missingTables.map(async (tblName) => {
+          try {
+            const sch = await api.getTableSchema(conn.id, dbNode.name, tblName);
+            const infos: TableColumnInfo[] = sch.columns.map((c) => ({
+              name: c.name,
+              dataType: c.dataType,
+              comment: c.comment,
+            }));
+            loadedSchemasRef.current[`${conn.id}\0${dbNode.name}\0${tblName}`] = infos;
+            fetchedEntries.push([tblName, infos]);
+          } catch {
+            // ignore transient schema fetch errors
+          }
+        }),
+      );
+
+      if (cancelled || fetchedEntries.length === 0) return;
+
+      const nextDetails = { ...schemaDetailsRef.current };
+      const mapPatch: Record<string, string[]> = {};
+      for (const [tblName, infos] of fetchedEntries) {
+        nextDetails[tblName] = infos;
+        mapPatch[tblName] = infos.map((c) => c.name);
+      }
+      schemaDetailsRef.current = nextDetails;
+      setSchemaMap((prev) => ({ ...prev, ...mapPatch }));
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [sqlText, conn.id, database, objectTree]);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const list = await api.getQueryHistory();
+      setHistoryList(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshHistory();
+  }, [refreshHistory]);
+
+  const runSql = useCallback(async () => {
+    const view = viewRef.current;
+    let queryToRun = view ? view.state.doc.toString() : sqlText;
+    if (view) {
+      const sel = view.state.selection.main;
+      if (!sel.empty) {
+        queryToRun = view.state.sliceDoc(sel.from, sel.to);
+      }
+    }
+    if (!queryToRun.trim()) {
+      onNotify('请输入要执行的 SQL 语句', true);
+      return;
+    }
+
+    const reqToken = ++runTokenRef.current;
+    const queryId =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `q-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    activeQueryIdRef.current = queryId;
+    setRunning(true);
+    try {
+      const res = await api.executeSql({
+        connectionId: conn.id,
+        database,
+        sql: queryToRun,
+        queryId,
+      });
+      if (reqToken !== runTokenRef.current) return;
+
+      const stmtList = res.statementResults ?? [];
+      let defaultIdx = 0;
+      for (let i = stmtList.length - 1; i >= 0; i -= 1) {
+        if (stmtList[i].columns.length > 0) {
+          defaultIdx = i;
+          break;
+        }
+        defaultIdx = stmtList.length - 1;
+      }
+
+      setResult(res);
+      setActiveStmtIdx(Math.max(0, defaultIdx));
+      setPreviewLimit(500);
+
+      const nowStr = new Date().toTimeString().slice(0, 8);
+      if (stmtList.length > 1) {
+        const stmtLogs = stmtList
+          .slice()
+          .reverse()
+          .map(
+            (s) =>
+              `[${nowStr}] [OK #${s.index}] ${s.message} (${s.executionMs}ms) — ${s.sqlPreview}`,
+          );
+        setMessages((prev) => [...stmtLogs, ...prev]);
+      } else {
+        setMessages((prev) => [
+          `[${nowStr}] [OK] ${res.message} · ${res.executionMs}ms`,
+          ...prev,
+        ]);
+      }
+      const hasAnyCols = res.columns.length > 0 || stmtList.some((s) => s.columns.length > 0);
+      setSubTab(hasAnyCols ? 'results' : 'messages');
+      await refreshHistory();
+    } catch (err) {
+      if (reqToken !== runTokenRef.current) return;
+      const errMsg = String(err);
+      setMessages((prev) => [
+        `[${new Date().toTimeString().slice(0, 8)}] [ERROR] ${errMsg}`,
+        ...prev,
+      ]);
+      setSubTab('messages');
+      onNotify(`SQL 执行失败: ${errMsg}`, true);
+      await refreshHistory();
+    } finally {
+      if (reqToken === runTokenRef.current) {
+        activeQueryIdRef.current = null;
+        setRunning(false);
+      }
+    }
+  }, [conn.id, database, sqlText, onNotify, refreshHistory]);
+
+  const cancelRun = async () => {
+    runTokenRef.current += 1;
+    const qid = activeQueryIdRef.current;
+    activeQueryIdRef.current = null;
+    setRunning(false);
+
+    if (!qid) {
+      onNotify('已停止等待查询结果');
+      return;
+    }
+
+    try {
+      const cancelRes = await api.cancelQuery(qid);
+      const tag = cancelRes.dbCancelled ? 'CANCELLED:DB' : 'CANCELLED:WAIT_STOPPED';
+      setMessages((prev) => [
+        `[${new Date().toTimeString().slice(0, 8)}] [${tag}] ${cancelRes.message}`,
+        ...prev,
+      ]);
+      setSubTab('messages');
+      onNotify(cancelRes.message, !cancelRes.dbCancelled);
+      await refreshHistory();
+    } catch (err) {
+      setMessages((prev) => [
+        `[${new Date().toTimeString().slice(0, 8)}] [CANCELLED:WAIT_STOPPED] 已停止界面等待: ${String(err)}`,
+        ...prev,
+      ]);
+      setSubTab('messages');
+      onNotify('已停止界面等待');
+    }
+  };
+
+  runRef.current = runSql;
+
+  const sqlDialect = useMemo(() => {
+    switch (conn.driver) {
+      case 'mysql':
+        return MySQL;
+      case 'postgres':
+        return PostgreSQL;
+      case 'sqlite':
+        return SQLite;
+      case 'mssql':
+        return MSSQL;
+      default:
+        return StandardSQL;
+    }
+  }, [conn.driver]);
+
+  // Initialize CodeMirror 6 once per tab mount
+  useEffect(() => {
+    if (!editorHostRef.current) return;
+
+    const runKeymap = keymap.of([
+      {
+        key: 'Mod-Enter',
+        run: () => {
+          runRef.current();
+          return true;
+        },
+      },
+      ...closeBracketsKeymap,
+      ...completionKeymap,
+      ...defaultKeymap,
+      ...historyKeymap,
+      indentWithTab,
+    ]);
+
+    const state = EditorState.create({
+      doc: sqlText,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        history(),
+        bracketMatching(),
+        closeBrackets(),
+        autocompletion(),
+        placeholder('在此编写 SQL 查询，Ctrl+Enter 运行选中语句或全部脚本...'),
+        sqlCompartment.current.of([
+          sql({
+            dialect: sqlDialect,
+            schema: schemaMap,
+            upperCaseKeywords: true,
+          }),
+          sqlDialect.language.data.of({
+            autocomplete: contextualCompletionSourceRef.current,
+          }),
+        ]),
+        themeCompartment.current.of([
+          makeEditorTheme(polarity),
+          syntaxHighlighting(polarity === 'dark' ? DARK_HIGHLIGHT : LIGHT_HIGHLIGHT),
+        ]),
+        runKeymap,
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            const nextDoc = update.state.doc.toString();
+            setSqlText(nextDoc);
+            onSqlChangeRef.current?.(tabIdRef.current, nextDoc);
+          }
+        }),
+      ],
+    });
+
+    const view = new EditorView({
+      state,
+      parent: editorHostRef.current,
+    });
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Reconfigure theme dynamically when polarity changes
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartment.current.reconfigure([
+        makeEditorTheme(polarity),
+        syntaxHighlighting(polarity === 'dark' ? DARK_HIGHLIGHT : LIGHT_HIGHLIGHT),
+      ]),
+    });
+  }, [polarity]);
+
+  // Reconfigure SQL schema & dialect dynamically
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: sqlCompartment.current.reconfigure([
+        sql({
+          dialect: sqlDialect,
+          schema: schemaMap,
+          upperCaseKeywords: true,
+        }),
+        sqlDialect.language.data.of({
+          autocomplete: contextualCompletionSourceRef.current,
+        }),
+      ]),
+    });
+  }, [sqlDialect, schemaMap]);
+
+  const stmtResults = result?.statementResults ?? [];
+  const activeStmt = stmtResults.length > 0 ? stmtResults[activeStmtIdx] ?? stmtResults[0] : null;
+  const activeCols = activeStmt ? activeStmt.columns : result?.columns ?? [];
+  const activeRows = activeStmt ? activeStmt.rows : result?.rows ?? [];
+  const activeMsg = activeStmt ? activeStmt.message : result?.message ?? '';
+  const visibleRows = activeRows.slice(0, previewLimit);
+
+  const resultColKeys = useMemo(
+    () => activeCols.map((c, idx) => `${c.name}__${idx}`),
+    [activeCols],
+  );
+  const {
+    tableRef: resultTableRef,
+    colWidths: resultColWidths,
+    totalTableWidth: resultTotalWidth,
+    startColResize: startResultColResize,
+    resetColWidths: resetResultColWidths,
+  } = useColumnResize(
+    resultColKeys,
+    [46],
+    `${result?.executionMs ?? 0}:${activeStmtIdx}:${activeCols.length}`,
+  );
+
+  useEffect(() => {
+    onMetricsChange(tabId, {
+      rowLabel: result ? `返回 ${activeRows.length} 行` : 'SQL 就绪',
+      latencyMs: result?.executionMs ?? 0,
+      statusText: result ? activeMsg : `${conn.name}${database ? ` / ${database}` : ''}`,
+      pendingCount: 0,
+    });
+  }, [tabId, result, activeRows.length, activeMsg, conn.name, database, onMetricsChange]);
+
+  const setEditorDoc = (text: string) => {
+    setSqlText(text);
+    onSqlChangeRef.current?.(tabIdRef.current, text);
+    const view = viewRef.current;
+    if (view) {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: text },
+      });
+    }
+  };
+
+  const formatBasicSql = () => {
+    const kwRe =
+      /\b(select|from|where|inner join|left join|right join|join|on|group by|order by|having|limit|offset|insert into|values|update|set|delete from|as|and|or|desc|asc)\b/gi;
+    const formatted = sqlText
+      .replace(kwRe, (m) => m.toUpperCase())
+      .replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT)\b/g, '\n$1')
+      .trim();
+    setEditorDoc(formatted);
+    onNotify('已完成 SQL 关键字大写与断行格式化');
+  };
+
+  const quickSnippets = useMemo(() => {
+    const dbNode =
+      objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
+    const firstTbl = dbNode?.tables?.[0]?.name;
+    if (!firstTbl) return [];
+    return [
+      {
+        label: `查询 ${firstTbl}`,
+        sql: `SELECT *\nFROM ${firstTbl}\nLIMIT 50;`,
+      },
+      {
+        label: '行数统计',
+        sql: `SELECT COUNT(*) AS total_rows\nFROM ${firstTbl};`,
+      },
+    ];
+  }, [objectTree, database]);
+
+  const startSplitResize = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = editorHeight;
+    const containerHeight = splitContainerRef.current?.clientHeight ?? 680;
+    const maxEditorHeight = Math.max(140, containerHeight - 170);
+
+    const handleMouseMove = (ev: MouseEvent) => {
+      const next = Math.max(96, Math.min(maxEditorHeight, startH + (ev.clientY - startY)));
+      setEditorHeight(next);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  return (
+    <div ref={splitContainerRef} className="flex-1 min-h-0 flex flex-col">
+      {/* Toolbar */}
+      <div
+        className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
+      >
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            disabled={running}
+            onClick={runSql}
+            className="btn-ferro btn-ferro-accent disabled:opacity-50"
+          >
+            <Play size={13} fill="currentColor" />
+            <span>{running ? '执行中...' : '运行 (Ctrl+Enter)'}</span>
+          </button>
+
+          {running && (
+            <button
+              type="button"
+              onClick={cancelRun}
+              className="btn-ferro"
+              style={{ color: 'var(--danger)' }}
+            >
+              <span>取消</span>
+            </button>
+          )}
+
+          <button type="button" onClick={formatBasicSql} className="btn-ferro">
+            <Sparkles size={13} />
+            <span>格式化</span>
+          </button>
+
+          {activeCols.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                onOpenExportResult({
+                  label: activeStmt
+                    ? `语句 #${activeStmt.index} (${activeStmt.sqlPreview})`
+                    : '当前查询结果集',
+                  columns: activeCols,
+                  rows: activeRows,
+                  sql: sqlText,
+                })
+              }
+              className="btn-ferro"
+            >
+              <Download size={13} />
+              <span>导出结果</span>
+            </button>
+          )}
+
+          <span className="w-px h-5 mx-0.5" style={{ background: 'var(--border-color)' }} />
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <DriverBadge driver={conn.driver} />
+            <FerroSelect
+              value={conn.id}
+              options={connections.map((c) => ({
+                value: c.id,
+                label: c.name,
+                description: connectedIds.has(c.id) ? undefined : '(未连接)',
+              }))}
+              onChange={(nextConnId) => onChangeTarget(tabId, nextConnId)}
+              compact
+              className="min-w-[130px] max-w-[190px]"
+              title="切换查询连接"
+            />
+
+            {!connectedIds.has(conn.id) && (
+              <button
+                type="button"
+                disabled={connectingId === conn.id}
+                onClick={() => onConnectConn(conn)}
+                className="btn-ferro disabled:opacity-50"
+              >
+                {connectingId === conn.id ? '连接中...' : '连接'}
+              </button>
+            )}
+
+            {connectedIds.has(conn.id) && (objectTree?.databases?.length ?? 0) > 0 && (
+              <div className="flex items-center gap-1.5">
+                <Database size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                <FerroSelect
+                  value={database ?? ''}
+                  disabled={conn.driver === 'postgres'}
+                  options={(objectTree?.databases ?? []).map((db) => ({
+                    value: db.name,
+                    label: db.name,
+                  }))}
+                  placeholder="选择数据库..."
+                  onChange={(nextDb) => onChangeTarget(tabId, conn.id, nextDb || undefined)}
+                  compact
+                  mono
+                  className="min-w-[110px] max-w-[180px]"
+                  title={
+                    conn.driver === 'postgres'
+                      ? 'PostgreSQL 连接绑定于当前库，切库需新建连接'
+                      : '切换当前数据库'
+                  }
+                />
+                {conn.driver === 'postgres' && (
+                  <span
+                    className="text-[11px] px-1.5 py-0.5 rounded font-mono shrink-0"
+                    style={{ background: 'var(--surface-hover)', color: 'var(--text-muted)' }}
+                    title="PostgreSQL 连接绑定于配置中的数据库，若需查询其他库请新建连接"
+                  >
+                    切库需新建连接
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {quickSnippets.map((snip) => (
+            <button
+              key={snip.label}
+              type="button"
+              onClick={() => setEditorDoc(snip.sql)}
+              className="btn-ferro"
+            >
+              {snip.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* CodeMirror 6 Editor */}
+      <div
+        ref={editorHostRef}
+        className="shrink-0 overflow-hidden"
+        style={{ height: `${editorHeight}px` }}
+      />
+
+      {/* Resizable Splitter Handle */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        title="上下拖拽调整 SQL 编辑器与结果区高度（双击重置）"
+        onMouseDown={startSplitResize}
+        onDoubleClick={() => setEditorHeight(220)}
+        className="h-2 shrink-0 border-y flex items-center justify-center cursor-row-resize select-none group transition-colors"
+        style={{
+          borderColor: 'var(--border-color)',
+          background: 'var(--island-bg)',
+        }}
+      >
+        <span
+          className="w-10 h-0.5 rounded-full transition-colors group-hover:w-16"
+          style={{ background: 'var(--border-strong)' }}
+        />
+      </div>
+
+      {/* Result Sub-tabs */}
+      <div
+        className="px-4 py-1.5 border-b flex items-center justify-between text-xs"
+        style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
+      >
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => setSubTab('results')}
+            className="py-1 font-semibold border-b-2 cursor-pointer"
+            style={{
+              borderColor: subTab === 'results' ? 'var(--accent)' : 'transparent',
+              color: subTab === 'results' ? 'var(--text-primary)' : 'var(--text-muted)',
+            }}
+          >
+            结果集 ({activeRows.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('messages')}
+            className="py-1 font-semibold border-b-2 cursor-pointer"
+            style={{
+              borderColor: subTab === 'messages' ? 'var(--accent)' : 'transparent',
+              color: subTab === 'messages' ? 'var(--text-primary)' : 'var(--text-muted)',
+            }}
+          >
+            执行消息 ({messages.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('history')}
+            className="py-1 font-semibold border-b-2 cursor-pointer"
+            style={{
+              borderColor: subTab === 'history' ? 'var(--accent)' : 'transparent',
+              color: subTab === 'history' ? 'var(--text-primary)' : 'var(--text-muted)',
+            }}
+          >
+            执行历史 ({historyList.length})
+          </button>
+        </div>
+
+        {result && (
+          <span className="mono-num" style={{ color: 'var(--success)' }}>
+            总耗时 {result.executionMs}ms · {activeRows.length} 行
+          </span>
+        )}
+      </div>
+
+      {/* Multi-statement switcher */}
+      {subTab === 'results' && stmtResults.length > 1 && (
+        <div
+          className="px-4 py-1.5 border-b flex items-center gap-1.5 overflow-x-auto nice-scroll text-xs"
+          style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+        >
+          {stmtResults.map((st, idx) => {
+            const active = idx === activeStmtIdx;
+            return (
+              <button
+                key={st.index}
+                type="button"
+                onClick={() => {
+                  setActiveStmtIdx(idx);
+                  setPreviewLimit(500);
+                }}
+                className={`px-2 py-1 rounded-lg border font-mono cursor-pointer shrink-0 transition ${
+                  active ? 'font-semibold' : ''
+                }`}
+                style={{
+                  background: active ? 'var(--accent-soft)' : 'var(--island-bg)',
+                  borderColor: active ? 'var(--accent)' : 'var(--border-color)',
+                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+                title={st.sqlPreview}
+              >
+                语句 #{st.index} · {st.columns.length > 0 ? `${st.rows.length} 行` : `影响 ${st.affectedRows} 行`}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Output Pane */}
+      {subTab === 'results' && (
+        <div className="flex-1 min-h-0 flex flex-col">
+          {result && activeCols.length > 0 ? (
+            <>
+              {activeRows.length > previewLimit && (
+                <div
+                  className="px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{ borderColor: 'var(--border-color)', background: 'var(--accent-soft)' }}
+                >
+                  <span>
+                    为保证流畅渲染，当前预览前 <strong>{visibleRows.length}</strong> /{' '}
+                    <strong>{activeRows.length}</strong> 行
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewLimit((n) => n + 500)}
+                      className="btn-ferro"
+                    >
+                      加载更多 (+500)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenExportResult({
+                          label: activeStmt
+                            ? `语句 #${activeStmt.index} (${activeStmt.sqlPreview})`
+                            : '当前查询结果集',
+                          columns: activeCols,
+                          rows: activeRows,
+                          sql: sqlText,
+                        })
+                      }
+                      className="btn-ferro btn-ferro-accent"
+                    >
+                      流式导出完整结果
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="flex-1 overflow-auto nice-scroll">
+                <table
+                  ref={resultTableRef}
+                  className={`ferro-table ${resultColWidths ? 'has-col-widths' : ''}`}
+                  style={
+                    resultTotalWidth ? { width: `${resultTotalWidth}px`, minWidth: '100%' } : undefined
+                  }
+                >
+                  {resultColWidths && (
+                    <colgroup>
+                      <col style={{ width: 46 }} />
+                      {resultColKeys.map((k) => (
+                        <col key={k} style={{ width: `${resultColWidths[k] ?? 150}px` }} />
+                      ))}
+                    </colgroup>
+                  )}
+                  <thead>
+                    <tr>
+                      <th style={{ width: 46, textAlign: 'center' }}>#</th>
+                      {activeCols.map((c, colIdx) => {
+                        const colKey = resultColKeys[colIdx];
+                        return (
+                          <th key={colKey} data-col-key={colKey}>
+                            <div className="flex items-center gap-1.5 pr-2 overflow-hidden">
+                              <span className="truncate">{c.name}</span>
+                              <span className="opacity-60 font-mono text-xs shrink-0">
+                                {c.dataType}
+                              </span>
+                            </div>
+                            <div
+                              role="separator"
+                              aria-orientation="vertical"
+                              title="左右拖拽调整列宽（双击恢复自动宽度）"
+                              onMouseDown={(e) => startResultColResize(colKey, e)}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                resetResultColWidths();
+                              }}
+                              className="col-resize-handle"
+                            />
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleRows.map((r, rIdx) => (
+                      <tr key={rIdx}>
+                        <td
+                          className="mono-num text-center"
+                          style={{ color: 'var(--text-muted)', background: 'var(--island-bg)' }}
+                        >
+                          {rIdx + 1}
+                        </td>
+                        {r.map((cell, cIdx) => (
+                          <td
+                            key={cIdx}
+                            className={typeof cell === 'number' ? 'mono-num' : ''}
+                            style={{ color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)' }}
+                          >
+                            {cell === null
+                              ? 'NULL'
+                              : typeof cell === 'object'
+                                ? JSON.stringify(cell)
+                                : String(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                    {activeRows.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={activeCols.length + 1}
+                          className="text-center py-8 text-xs"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          查询返回 0 行（列头元数据已保留，可直接点击「导出结果」导出表头）
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <div className="p-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              {result ? activeMsg : '尚未运行查询，按 Ctrl+Enter 或点击「运行」开始执行'}
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'messages' && (
+        <div className="flex-1 overflow-auto nice-scroll p-4 font-mono text-xs space-y-1.5">
+          {messages.map((m, i) => (
+            <div
+              key={i}
+              style={{
+                color: m.includes('[ERROR]')
+                  ? 'var(--danger)'
+                  : m.includes('[OK]')
+                    ? 'var(--success)'
+                    : 'var(--text-secondary)',
+              }}
+            >
+              {m}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {subTab === 'history' && (
+        <div className="flex-1 overflow-auto nice-scroll p-3 space-y-2">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={async () => {
+                await api.clearQueryHistory();
+                setHistoryList([]);
+              }}
+              className="btn-ferro"
+            >
+              <Trash2 size={12} />
+              <span>清空历史</span>
+            </button>
+          </div>
+          {historyList.map((h) => (
+            <div
+              key={h.id}
+              onClick={() => setEditorDoc(h.sql)}
+              className="p-2.5 rounded-xl border flex items-center justify-between gap-3 text-xs cursor-pointer transition hover:opacity-90"
+              style={{ background: 'var(--island-bg)', borderColor: 'var(--border-color)' }}
+              title="点击回填到编辑器"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                    {h.executedAt.slice(11, 19)}
+                  </span>
+                  <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                    {h.connectionName}
+                  </span>
+                  <span
+                    className="px-1.5 rounded font-mono text-xs"
+                    style={{
+                      background: h.success ? 'var(--success-soft)' : 'var(--danger-soft)',
+                      color: h.success ? 'var(--success)' : 'var(--danger)',
+                    }}
+                  >
+                    {h.success ? `${h.rowCount} 行` : '失败'}
+                  </span>
+                </div>
+                <div className="font-mono truncate">{h.sql}</div>
+              </div>
+              <span className="mono-num shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                {h.executionMs}ms
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};

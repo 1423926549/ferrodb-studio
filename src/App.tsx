@@ -1,0 +1,1663 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { check, type Update } from '@tauri-apps/plugin-updater';
+import { AlertTriangle, Database, Plus } from 'lucide-react';
+import { api, buildDropDatabaseSql, buildDropTableSql } from './api/tauri';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { ConfirmProdModal } from './components/ConfirmProdModal';
+import { ConnectionModal } from './components/ConnectionModal';
+import { ConnectionOverviewView } from './components/ConnectionOverviewView';
+import { CreateDatabaseModal } from './components/CreateDatabaseModal';
+import { DataGridView } from './components/DataGridView';
+import { DatabaseOverviewView } from './components/DatabaseOverviewView';
+import { ExecutionCapsule } from './components/ExecutionCapsule';
+import { ImportExportModal } from './components/ImportExportModal';
+import {
+  NotificationBellButton,
+  NotificationCenter,
+  type NotificationItem,
+} from './components/NotificationCenter';
+import { RedisBrowserView } from './components/RedisBrowserView';
+import { RenameTableModal } from './components/RenameTableModal';
+import { SidebarIsland } from './components/SidebarIsland';
+import { SqlWorkbenchView } from './components/SqlWorkbenchView';
+import { TableDesignerView } from './components/TableDesignerView';
+import { TopbarIsland } from './components/TopbarIsland';
+import { UpdateModal } from './components/UpdateModal';
+import { WorkspaceTabs } from './components/WorkspaceTabs';
+import type {
+  CapsuleMetrics,
+  ConnectionConfig,
+  ExportResultSnapshot,
+  ObjectTree,
+  ThemePolarity,
+  WorkspaceTab,
+} from './types/ferro';
+
+const POLARITY_STORAGE_KEY = 'ferrodb_polarity';
+const WORKSPACE_SESSION_KEY = 'ferrodb_workspace_session_v1';
+
+interface PersistedSession {
+  activeConnId: string | null;
+  activeTabId: string | null;
+  tabs: WorkspaceTab[];
+  sqlDrafts: Record<string, string>;
+}
+
+export const App: React.FC = () => {
+  const [polarity, setPolarity] = useState<ThemePolarity>(() => {
+    const saved = localStorage.getItem(POLARITY_STORAGE_KEY);
+    return saved === 'light' ? 'light' : 'dark';
+  });
+
+  const [connections, setConnections] = useState<ConnectionConfig[]>([]);
+  const [activeConnId, setActiveConnId] = useState<string | null>(null);
+  const [trees, setTrees] = useState<Record<string, ObjectTree>>({});
+  const [connectedIds, setConnectedIds] = useState<Set<string>>(new Set());
+  const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [loadingDbKeys, setLoadingDbKeys] = useState<Set<string>>(new Set());
+  const [connRefreshEpoch, setConnRefreshEpoch] = useState<Record<string, number>>({});
+  const treesRef = useRef(trees);
+  treesRef.current = trees;
+  const loadingDbKeysRef = useRef<Set<string>>(new Set());
+  const handleLoadDatabaseTablesRef = useRef<
+    (connId: string, database: string, force?: boolean) => Promise<void>
+  >(async () => {});
+  const sessionRestoredRef = useRef(false);
+  const sqlDraftsRef = useRef<Record<string, string>>({});
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const activeConnIdRef = useRef(activeConnId);
+  activeConnIdRef.current = activeConnId;
+
+  const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [metricsByTab, setMetricsByTab] = useState<Record<string, CapsuleMetrics>>({});
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+
+  // Modals & Toast
+  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [editingConn, setEditingConn] = useState<ConnectionConfig | null>(null);
+  const [createDbConn, setCreateDbConn] = useState<ConnectionConfig | null>(null);
+  const [renameTableTarget, setRenameTableTarget] = useState<{
+    conn: ConnectionConfig;
+    database?: string;
+    tableName: string;
+  } | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [transferState, setTransferState] = useState<{
+    open: boolean;
+    mode: 'export' | 'import';
+    conn?: ConnectionConfig;
+    database?: string;
+    table?: string;
+    sql?: string;
+    resultSnapshot?: ExportResultSnapshot;
+  }>({ open: false, mode: 'export' });
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    isProd: boolean;
+    sql: string;
+    description?: string;
+    title?: string;
+    danger?: boolean;
+    requiredWord?: string;
+    confirmLabel?: string;
+    confirmPrompt?: string;
+    onConfirm: () => Promise<void>;
+  }>({ open: false, isProd: false, sql: '', onConfirm: async () => {} });
+
+  const [activeToasts, setActiveToasts] = useState<NotificationItem[]>([]);
+  const [notificationHistory, setNotificationHistory] = useState<NotificationItem[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyOpenRef = useRef(false);
+  historyOpenRef.current = historyOpen;
+
+  const notify = useCallback((msg: string, isError = false) => {
+    const item: NotificationItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      msg,
+      isError,
+      timestamp: Date.now(),
+      read: historyOpenRef.current,
+    };
+    setNotificationHistory((prev) => [item, ...prev].slice(0, 30));
+    setActiveToasts((prev) => {
+      const next = [...prev];
+      if (next.length >= 3) {
+        const dropIdx = next.findIndex((n) => !n.isError);
+        next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+      }
+      next.push(item);
+      return next;
+    });
+  }, []);
+
+  const unreadErrorCount = useMemo(
+    () => notificationHistory.filter((n) => n.isError && !n.read).length,
+    [notificationHistory],
+  );
+
+  const toggleNotificationHistory = useCallback(() => {
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setNotificationHistory((hist) => hist.map((n) => (n.read ? n : { ...n, read: true })));
+      }
+      return next;
+    });
+  }, []);
+
+  const handleChangePolarity = useCallback((next: ThemePolarity) => {
+    setPolarity(next);
+    localStorage.setItem(POLARITY_STORAGE_KEY, next);
+  }, []);
+
+  useEffect(() => {
+    api.setWindowTheme(polarity).catch(() => {});
+  }, [polarity]);
+
+  const updateTabMetrics = useCallback((tabId: string, metrics: CapsuleMetrics) => {
+    setMetricsByTab((prev) => {
+      const cur = prev[tabId];
+      if (
+        cur &&
+        cur.rowLabel === metrics.rowLabel &&
+        cur.latencyMs === metrics.latencyMs &&
+        cur.statusText === metrics.statusText &&
+        cur.pendingCount === metrics.pendingCount &&
+        cur.onPreviewPending === metrics.onPreviewPending
+      ) {
+        return prev;
+      }
+      return { ...prev, [tabId]: metrics };
+    });
+  }, []);
+
+  const openOrFocusTab = useCallback((newTab: WorkspaceTab) => {
+    setTabs((prev) => {
+      const existing = prev.find((t) => t.id === newTab.id);
+      if (existing) return prev;
+      return [...prev, newTab];
+    });
+    setActiveTabId(newTab.id);
+  }, []);
+
+  const openConnectionOverview = useCallback(
+    (conn: ConnectionConfig) => {
+      setActiveConnId(conn.id);
+      openOrFocusTab({
+        id: `conn:${conn.id}`,
+        kind: 'conn-overview',
+        title: conn.name,
+        connectionId: conn.id,
+        driver: conn.driver,
+      });
+    },
+    [openOrFocusTab],
+  );
+
+  const connectAndOpen = useCallback(
+    async (
+      conn: ConnectionConfig,
+      autoOpenFirst = true,
+      forceReconnect = false,
+    ): Promise<ObjectTree | null> => {
+      setActiveConnId(conn.id);
+      if (!forceReconnect && connectedIds.has(conn.id)) {
+        if (autoOpenFirst) {
+          openConnectionOverview(conn);
+        }
+        return treesRef.current[conn.id] ?? null;
+      }
+
+      const prevLoadedDbNames = forceReconnect
+        ? new Set(
+            (treesRef.current[conn.id]?.databases ?? [])
+              .filter((d) => d.tablesLoaded !== false)
+              .map((d) => d.name),
+          )
+        : new Set<string>();
+
+      setConnectingId(conn.id);
+      try {
+        const tree = await api.connectSession(conn.id);
+        setTrees((prev) => ({ ...prev, [conn.id]: tree }));
+        setConnectedIds((prev) => new Set(prev).add(conn.id));
+
+        const firstDb = tree.databases[0]?.name;
+        if (firstDb) {
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.kind === 'sql' && t.connectionId === conn.id && !t.database
+                ? { ...t, database: firstDb }
+                : t,
+            ),
+          );
+        }
+
+        if (forceReconnect) {
+          setConnRefreshEpoch((prev) => ({
+            ...prev,
+            [conn.id]: (prev[conn.id] ?? 0) + 1,
+          }));
+          const toReload = tree.databases
+            .filter((d) => d.tablesLoaded === false && prevLoadedDbNames.has(d.name))
+            .map((d) => d.name);
+          if (toReload.length > 0) {
+            void Promise.all(
+              toReload.map((db) => handleLoadDatabaseTablesRef.current(conn.id, db, true)),
+            );
+          }
+        }
+
+        if (autoOpenFirst) {
+          openConnectionOverview(conn);
+        }
+        return tree;
+      } catch (err) {
+        if (forceReconnect) {
+          setConnectedIds((prev) => {
+            if (!prev.has(conn.id)) return prev;
+            const next = new Set(prev);
+            next.delete(conn.id);
+            return next;
+          });
+          notify(`刷新连接 "${conn.name}" 失败: ${String(err)}`, true);
+        } else {
+          notify(`连接 "${conn.name}" 失败: ${String(err)}`, true);
+        }
+        return null;
+      } finally {
+        setConnectingId(null);
+      }
+    },
+    [connectedIds, notify, openConnectionOverview],
+  );
+
+  // Initial startup load & restore previous workspace session
+  useEffect(() => {
+    let mounted = true;
+    async function bootstrap() {
+      try {
+        const list = await api.listConnections();
+        if (!mounted) return;
+        setConnections(list);
+
+        const raw = localStorage.getItem(WORKSPACE_SESSION_KEY);
+        if (!raw) return;
+
+        const saved = JSON.parse(raw) as Partial<PersistedSession>;
+        const connById = new Map(list.map((c) => [c.id, c]));
+        const validTabs = (Array.isArray(saved.tabs) ? saved.tabs : [])
+          .filter((t) => t && typeof t.id === 'string' && connById.has(t.connectionId))
+          .map((t) => ({
+            ...t,
+            driver: connById.get(t.connectionId)!.driver,
+          }));
+
+        if (validTabs.length === 0) {
+          if (saved.activeConnId && connById.has(saved.activeConnId)) {
+            setActiveConnId(saved.activeConnId);
+          }
+          return;
+        }
+
+        const connIdsToConnect = Array.from(
+          new Set(validTabs.map((t) => t.connectionId)),
+        );
+        const results = await Promise.allSettled(
+          connIdsToConnect.map(async (cid) => ({
+            cid,
+            tree: await api.connectSession(cid),
+          })),
+        );
+        if (!mounted) return;
+
+        const restoredTrees: Record<string, ObjectTree> = {};
+        const restoredConnectedIds = new Set<string>();
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            restoredTrees[r.value.cid] = r.value.tree;
+            restoredConnectedIds.add(r.value.cid);
+          }
+        }
+
+        const finalTabs = validTabs.filter(
+          (t) => t.kind === 'sql' || restoredConnectedIds.has(t.connectionId),
+        );
+
+        const nextDrafts: Record<string, string> = {};
+        if (saved.sqlDrafts && typeof saved.sqlDrafts === 'object') {
+          for (const t of finalTabs) {
+            const draft = saved.sqlDrafts[t.id];
+            if (typeof draft === 'string') {
+              nextDrafts[t.id] = draft;
+            }
+          }
+        }
+        sqlDraftsRef.current = nextDrafts;
+
+        const hydratedTabs = finalTabs.map((t) =>
+          t.kind === 'sql' && nextDrafts[t.id] !== undefined
+            ? { ...t, initialSql: nextDrafts[t.id] }
+            : t,
+        );
+
+        const nextActiveTabId =
+          saved.activeTabId && hydratedTabs.some((t) => t.id === saved.activeTabId)
+            ? saved.activeTabId
+            : (hydratedTabs[hydratedTabs.length - 1]?.id ?? null);
+
+        const nextActiveConnId =
+          saved.activeConnId && connById.has(saved.activeConnId)
+            ? saved.activeConnId
+            : (hydratedTabs.find((t) => t.id === nextActiveTabId)?.connectionId ?? null);
+
+        setTrees((prev) => ({ ...prev, ...restoredTrees }));
+        setConnectedIds(restoredConnectedIds);
+        setTabs(hydratedTabs);
+        setActiveTabId(nextActiveTabId);
+        if (nextActiveConnId) {
+          setActiveConnId(nextActiveConnId);
+        }
+      } catch (err) {
+        if (mounted) notify(`初始化连接列表失败: ${String(err)}`, true);
+      } finally {
+        sessionRestoredRef.current = true;
+      }
+    }
+    void bootstrap();
+    return () => {
+      mounted = false;
+      if (draftSaveTimerRef.current) window.clearTimeout(draftSaveTimerRef.current);
+    };
+  }, [notify]);
+
+  const persistWorkspaceSession = useCallback(
+    (
+      nextTabs: WorkspaceTab[],
+      nextActiveTabId: string | null,
+      nextActiveConnId: string | null,
+    ) => {
+      try {
+        const cleanTabs = nextTabs
+          .filter((t) => !(t.kind === 'designer' && t.isNewTable))
+          .map((t) =>
+            t.kind === 'sql'
+              ? { ...t, initialSql: sqlDraftsRef.current[t.id] ?? t.initialSql }
+              : t,
+          );
+        const cleanIds = new Set(cleanTabs.map((t) => t.id));
+        const cleanDrafts: Record<string, string> = {};
+        for (const [k, v] of Object.entries(sqlDraftsRef.current)) {
+          if (cleanIds.has(k)) cleanDrafts[k] = v;
+        }
+        sqlDraftsRef.current = cleanDrafts;
+        const payload: PersistedSession = {
+          activeConnId: nextActiveConnId,
+          activeTabId:
+            nextActiveTabId && cleanIds.has(nextActiveTabId) ? nextActiveTabId : null,
+          tabs: cleanTabs,
+          sqlDrafts: cleanDrafts,
+        };
+        localStorage.setItem(WORKSPACE_SESSION_KEY, JSON.stringify(payload));
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!sessionRestoredRef.current) return;
+    persistWorkspaceSession(tabs, activeTabId, activeConnId);
+  }, [tabs, activeTabId, activeConnId, persistWorkspaceSession]);
+
+  const handleSqlDraftChange = useCallback(
+    (tabId: string, sql: string) => {
+      sqlDraftsRef.current[tabId] = sql;
+      if (!sessionRestoredRef.current) return;
+      if (draftSaveTimerRef.current) window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = window.setTimeout(() => {
+        persistWorkspaceSession(
+          tabsRef.current,
+          activeTabIdRef.current,
+          activeConnIdRef.current,
+        );
+      }, 400);
+    },
+    [persistWorkspaceSession],
+  );
+
+  // Global Ctrl+K shortcut + suppress default WebView2 browser context menu
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable ||
+          target.closest('.cm-editor'))
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('contextmenu', onContextMenu);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('contextmenu', onContextMenu);
+    };
+  }, []);
+
+  // Silent startup check for updates on GitHub Releases
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const found = await check();
+        if (!cancelled && found) {
+          setAvailableUpdate(found);
+          setUpdateModalOpen(true);
+        }
+      } catch {
+        // Ignore offline/network errors during background check
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? null,
+    [tabs, activeTabId],
+  );
+
+  const activeConn = useMemo(() => {
+    const cid = activeTab?.connectionId ?? activeConnId;
+    return connections.find((c) => c.id === cid) ?? connections[0] ?? null;
+  }, [activeTab, activeConnId, connections]);
+
+  const handleDisconnect = async (connId: string): Promise<boolean> => {
+    try {
+      await api.disconnectSession(connId);
+      setConnectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(connId);
+        return next;
+      });
+      setTabs((prev) => prev.filter((t) => t.connectionId !== connId));
+      notify('已断开数据库会话');
+      return true;
+    } catch (err) {
+      notify(`断开失败: ${String(err)}`, true);
+      return false;
+    }
+  };
+
+  const handleLoadDatabaseTables = useCallback(
+    async (connId: string, database: string, force = false) => {
+      const dbKey = `${connId}:${database}`;
+      if (loadingDbKeysRef.current.has(dbKey)) return;
+      const curDb = treesRef.current[connId]?.databases.find((d) => d.name === database);
+      if (!force && curDb && curDb.tablesLoaded !== false) return;
+
+      loadingDbKeysRef.current.add(dbKey);
+      setLoadingDbKeys(new Set(loadingDbKeysRef.current));
+      try {
+        const tables = await api.listDatabaseTables(connId, database);
+        setTrees((prev) => {
+          const existing = prev[connId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [connId]: {
+              ...existing,
+              databases: existing.databases.map((db) =>
+                db.name === database ? { ...db, tables, tablesLoaded: true } : db,
+              ),
+            },
+          };
+        });
+      } catch (err) {
+        notify(`加载库 "${database}" 表清单失败: ${String(err)}`, true);
+      } finally {
+        loadingDbKeysRef.current.delete(dbKey);
+        setLoadingDbKeys(new Set(loadingDbKeysRef.current));
+      }
+    },
+    [notify],
+  );
+  handleLoadDatabaseTablesRef.current = handleLoadDatabaseTables;
+
+  const sqlConnections = useMemo(
+    () => connections.filter((c) => c.driver !== 'redis'),
+    [connections],
+  );
+
+  const handleChangeSqlTabTarget = useCallback(
+    async (tabId: string, nextConnId: string, nextDatabase?: string) => {
+      const targetConn = connections.find((c) => c.id === nextConnId);
+      if (!targetConn) return;
+      setActiveConnId(targetConn.id);
+
+      if (!connectedIds.has(targetConn.id)) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  connectionId: targetConn.id,
+                  driver: targetConn.driver,
+                  database: undefined,
+                  title: `查询 · ${targetConn.name}`,
+                }
+              : t,
+          ),
+        );
+        const tree = await connectAndOpen(targetConn, false);
+        const resolvedDb = nextDatabase ?? tree?.databases?.[0]?.name;
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tabId ? { ...t, database: resolvedDb } : t)),
+        );
+        const dbNode = tree?.databases.find((d) => d.name === resolvedDb);
+        if (resolvedDb && dbNode?.tablesLoaded === false) {
+          void handleLoadDatabaseTables(targetConn.id, resolvedDb);
+        }
+        return;
+      }
+
+      const tree = treesRef.current[targetConn.id];
+      const resolvedDb =
+        nextDatabase !== undefined ? nextDatabase : tree?.databases?.[0]?.name;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                connectionId: targetConn.id,
+                driver: targetConn.driver,
+                database: resolvedDb,
+                title: `查询 · ${targetConn.name}`,
+              }
+            : t,
+        ),
+      );
+      const dbNode = tree?.databases.find((d) => d.name === resolvedDb);
+      if (resolvedDb && dbNode?.tablesLoaded === false) {
+        void handleLoadDatabaseTables(targetConn.id, resolvedDb);
+      }
+    },
+    [connections, connectedIds, connectAndOpen, handleLoadDatabaseTables],
+  );
+
+  const handleRefreshTree = async (connId: string) => {
+    try {
+      const prevTree = treesRef.current[connId];
+      const loadedDbNames = new Set(
+        (prevTree?.databases ?? [])
+          .filter((d) => d.tablesLoaded !== false)
+          .map((d) => d.name),
+      );
+      const freshTree = await api.listObjectTree(connId);
+      setTrees((prev) => ({ ...prev, [connId]: freshTree }));
+      setConnRefreshEpoch((prev) => ({ ...prev, [connId]: (prev[connId] ?? 0) + 1 }));
+      const toReload = freshTree.databases
+        .filter((d) => d.tablesLoaded === false && loadedDbNames.has(d.name))
+        .map((d) => d.name);
+      if (toReload.length > 0) {
+        await Promise.all(toReload.map((db) => handleLoadDatabaseTables(connId, db, true)));
+      }
+      notify('对象树已刷新');
+    } catch (err) {
+      notify(`刷新对象树失败: ${String(err)}`, true);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTabId && !tabs.some((t) => t.id === activeTabId)) {
+      setActiveTabId(tabs[tabs.length - 1]?.id ?? null);
+    }
+  }, [tabs, activeTabId]);
+
+  const closeTabsMatching = useCallback((predicate: (t: WorkspaceTab) => boolean) => {
+    setTabs((prev) => prev.filter((t) => !predicate(t)));
+  }, []);
+
+  const handleDropDatabase = useCallback(
+    (conn: ConnectionConfig, database: string) => {
+      const sql = buildDropDatabaseSql(conn.driver, database);
+      setConfirmState({
+        open: true,
+        isProd: conn.env === 'prod',
+        danger: true,
+        sql,
+        title: `删除数据库 "${database}"`,
+        requiredWord: database,
+        confirmPrompt: `请输入数据库名 "${database}" 确认永久删除（不可恢复）：`,
+        confirmLabel: '永久删除数据库',
+        onConfirm: async () => {
+          try {
+            await api.applyDdl({ connectionId: conn.id, ddlSql: sql });
+            closeTabsMatching((t) => t.connectionId === conn.id && t.database === database);
+            const tree = await api.listObjectTree(conn.id);
+            setTrees((prev) => ({ ...prev, [conn.id]: tree }));
+            notify(`已删除数据库 "${database}"`);
+          } catch (err) {
+            notify(`删除数据库失败: ${String(err)}`, true);
+          }
+        },
+      });
+    },
+    [closeTabsMatching, notify],
+  );
+
+  const handleDropTable = useCallback(
+    (
+      conn: ConnectionConfig,
+      database: string,
+      tableName: string,
+      tableKind: 'table' | 'view',
+    ) => {
+      const sql = buildDropTableSql(conn.driver, database, tableName, tableKind);
+      const kindLabel = tableKind === 'view' ? '视图' : '数据表';
+      setConfirmState({
+        open: true,
+        isProd: conn.env === 'prod',
+        danger: true,
+        sql,
+        title: `删除${kindLabel} "${tableName}"`,
+        requiredWord: tableName,
+        confirmPrompt: `请输入${kindLabel}名 "${tableName}" 确认永久删除（不可恢复）：`,
+        confirmLabel: `删除${kindLabel}`,
+        onConfirm: async () => {
+          try {
+            await api.applyDdl({ connectionId: conn.id, database, ddlSql: sql });
+            closeTabsMatching(
+              (t) =>
+                t.connectionId === conn.id &&
+                t.database === database &&
+                t.tableName === tableName,
+            );
+            await handleLoadDatabaseTables(conn.id, database, true);
+            notify(`已删除${kindLabel} "${tableName}"`);
+          } catch (err) {
+            notify(`删除${kindLabel}失败: ${String(err)}`, true);
+          }
+        },
+      });
+    },
+    [closeTabsMatching, notify],
+  );
+
+  const handleDeleteConnection = (conn: ConnectionConfig) => {
+    const targetLabel =
+      conn.driver === 'sqlite'
+        ? conn.filePath || '(未指定 SQLite 文件路径)'
+        : `${conn.host ?? '127.0.0.1'}:${conn.port ?? ''}${conn.database ? `/${conn.database}` : ''}`;
+
+    setConfirmState({
+      open: true,
+      isProd: conn.env === 'prod',
+      danger: true,
+      title: `删除数据库连接 "${conn.name}"`,
+      sql: '',
+      description: [
+        `连接类型：${conn.driver.toUpperCase()}`,
+        `连接目标：${targetLabel}`,
+        '删除后将移除本地加密保存的连接配置与凭证，并关闭该连接下已打开的标签页（不会删除远端数据库中的任何数据）。',
+      ].join('\n'),
+      requiredWord: undefined,
+      confirmPrompt:
+        conn.env === 'prod'
+          ? '该连接标记为生产环境 (PROD)，请输入 PROD 确认删除此连接配置：'
+          : undefined,
+      confirmLabel: '确认删除',
+      onConfirm: async () => {
+        try {
+          await api.deleteConnection(conn.id);
+          setConnections((prev) => prev.filter((c) => c.id !== conn.id));
+          setConnectedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(conn.id);
+            return next;
+          });
+          setTrees((prev) => {
+            if (!(conn.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[conn.id];
+            return next;
+          });
+          setTabs((prev) => prev.filter((t) => t.connectionId !== conn.id));
+          notify(`已删除连接 "${conn.name}"`);
+        } catch (err) {
+          notify(`删除失败: ${String(err)}`, true);
+        }
+      },
+    });
+  };
+
+  const openSqlTab = useCallback(
+    (conn: ConnectionConfig | null, database?: string, initialSql?: string) => {
+      if (!conn) {
+        notify('请先选择或新建一个数据库连接', true);
+        return;
+      }
+      if (conn.driver === 'redis') {
+        const dbName = database ?? trees[conn.id]?.databases?.[0]?.name ?? 'db0';
+        openOrFocusTab({
+          id: `redis:${conn.id}:${dbName}`,
+          kind: 'redis',
+          title: `${conn.name} · ${dbName}`,
+          connectionId: conn.id,
+          driver: 'redis',
+          database: dbName,
+        });
+        return;
+      }
+      const id = `sql:${conn.id}:${Date.now()}`;
+      const db = database ?? trees[conn.id]?.databases?.[0]?.name;
+      openOrFocusTab({
+        id,
+        kind: 'sql',
+        title: `查询 · ${conn.name}`,
+        connectionId: conn.id,
+        driver: conn.driver,
+        database: db,
+        initialSql,
+      });
+    },
+    [notify, openOrFocusTab, trees],
+  );
+
+  const handleCloseTab = (tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabId === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveTabId(fallback ? fallback.id : null);
+      }
+      return next;
+    });
+  };
+
+  const handleCloseOtherTabs = (tabId: string) => {
+    setTabs((prev) => prev.filter((t) => t.id === tabId));
+    setActiveTabId(tabId);
+    const target = tabsRef.current.find((t) => t.id === tabId);
+    if (target) setActiveConnId(target.connectionId);
+  };
+
+  const handleCloseLeftTabs = (tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx <= 0) return prev;
+      const next = prev.slice(idx);
+      if (activeTabId && !next.some((t) => t.id === activeTabId)) {
+        setActiveTabId(tabId);
+      }
+      return next;
+    });
+  };
+
+  const handleCloseRightTabs = (tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx < 0 || idx >= prev.length - 1) return prev;
+      const next = prev.slice(0, idx + 1);
+      if (activeTabId && !next.some((t) => t.id === activeTabId)) {
+        setActiveTabId(tabId);
+      }
+      return next;
+    });
+  };
+
+  const handleCloseAllTabs = () => {
+    setTabs([]);
+    setActiveTabId(null);
+  };
+
+  const paletteCommands: PaletteCommand[] = useMemo(() => {
+    const cmds: PaletteCommand[] = [
+      {
+        id: 'theme-dark',
+        label: '切换为 深海流光玻璃主题 (Bioluminescent Dark)',
+        group: '主题外观',
+        action: () => handleChangePolarity('dark'),
+      },
+      {
+        id: 'theme-light',
+        label: '切换为 悬浮岛屿浅色主题 (Floating Islands Light)',
+        group: '主题外观',
+        action: () => handleChangePolarity('light'),
+      },
+      {
+        id: 'new-conn',
+        label: '新建数据库连接 (MySQL / PostgreSQL / SQLite / Redis / MSSQL)',
+        group: '连接',
+        action: () => {
+          setEditingConn(null);
+          setConnModalOpen(true);
+        },
+      },
+      {
+        id: 'new-sql',
+        label: '打开新的 SQL 查询工作台',
+        group: '工作台',
+        action: () => openSqlTab(activeConn),
+      },
+      {
+        id: 'notif-history',
+        label: '打开消息与报错记录',
+        group: '工作台',
+        action: () => {
+          setHistoryOpen(true);
+          setNotificationHistory((hist) => hist.map((n) => (n.read ? n : { ...n, read: true })));
+        },
+      },
+      {
+        id: 'check-update',
+        label: '检查应用更新 (GitHub Releases)',
+        group: '应用',
+        action: () => setUpdateModalOpen(true),
+      },
+      ...(activeConn &&
+      connectedIds.has(activeConn.id) &&
+      (activeConn.driver === 'mysql' ||
+        activeConn.driver === 'postgres' ||
+        activeConn.driver === 'mssql')
+        ? [
+            {
+              id: 'new-db',
+              label: `新建数据库 · ${activeConn.name}`,
+              group: '数据库',
+              action: () => setCreateDbConn(activeConn),
+            },
+          ]
+        : []),
+    ];
+
+    for (const c of connections) {
+      cmds.push({
+        id: `conn-${c.id}`,
+        label: `连接并打开 · ${c.name} (${c.driver.toUpperCase()})`,
+        group: '连接',
+        action: () => connectAndOpen(c, true),
+      });
+      const tree = trees[c.id];
+      if (tree) {
+        let tableCmdCount = 0;
+        for (const db of tree.databases) {
+          for (const t of db.tables) {
+            if (tableCmdCount >= 300) break;
+            tableCmdCount += 1;
+            cmds.push({
+              id: `tbl-${c.id}-${db.name}-${t.name}`,
+              label: `${c.name} / ${db.name} → ${t.name}`,
+              group: '数据表',
+              action: () =>
+                openOrFocusTab({
+                  id: `data:${c.id}:${db.name}:${t.name}`,
+                  kind: 'data',
+                  title: t.name,
+                  connectionId: c.id,
+                  driver: c.driver,
+                  database: db.name,
+                  tableName: t.name,
+                }),
+            });
+          }
+          if (tableCmdCount >= 300) break;
+        }
+      }
+    }
+    return cmds;
+  }, [
+    activeConn,
+    connectAndOpen,
+    connectedIds,
+    connections,
+    handleChangePolarity,
+    openOrFocusTab,
+    openSqlTab,
+    trees,
+  ]);
+
+  const transferConn = transferState.conn ?? activeConn;
+
+  const openTransferModal = useCallback(
+    (
+      mode: 'export' | 'import',
+      conn: ConnectionConfig,
+      database?: string,
+      table?: string,
+    ) => {
+      setActiveConnId(conn.id);
+      if (database) {
+        const dbNode = treesRef.current[conn.id]?.databases.find((d) => d.name === database);
+        if (dbNode?.tablesLoaded === false) {
+          void handleLoadDatabaseTables(conn.id, database);
+        }
+      }
+      setTransferState({
+        open: true,
+        mode,
+        conn,
+        database,
+        table,
+      });
+    },
+    [handleLoadDatabaseTables],
+  );
+
+  const activeMetrics: CapsuleMetrics = (activeTab && metricsByTab[activeTab.id]) || {
+    rowLabel: activeConn ? activeConn.driver.toUpperCase() : '未连接',
+    latencyMs: 0,
+    statusText: 'Rust 引擎就绪',
+    pendingCount: 0,
+  };
+
+  const notificationBellNode = (
+    <NotificationBellButton
+      totalCount={notificationHistory.length}
+      unreadErrorCount={unreadErrorCount}
+      active={historyOpen}
+      onClick={toggleNotificationHistory}
+    />
+  );
+
+  return (
+    <div
+      className="ferro-shell"
+      data-polarity={polarity}
+      data-driver={activeConn?.driver ?? 'sqlite'}
+      data-env={activeConn?.env ?? 'dev'}
+    >
+      <div className="bio-aura" />
+      {activeConn?.env === 'prod' && <div className="prod-beacon-bar" />}
+
+      <TopbarIsland
+        activeConn={activeConn}
+        connectedIds={connectedIds}
+        polarity={polarity}
+        hasAvailableUpdate={availableUpdate !== null}
+        onChangePolarity={handleChangePolarity}
+        onNewQuery={() => openSqlTab(activeConn)}
+        onOpenImportExport={() => {
+          if (!activeConn || !connectedIds.has(activeConn.id)) {
+            notify('请先连接一个关系型数据库再执行导入/导出', true);
+            return;
+          }
+          setTransferState({
+            open: true,
+            mode: 'export',
+            table: activeTab?.tableName,
+          });
+        }}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
+        onOpenCommandPalette={() => setCmdOpen(true)}
+        onOpenNewConnection={() => {
+          setEditingConn(null);
+          setConnModalOpen(true);
+        }}
+      />
+
+      <div className="flex-1 min-h-0 flex gap-3">
+        <SidebarIsland
+          connections={connections}
+          activeConnId={activeConn?.id ?? null}
+          activeTab={activeTab}
+          trees={trees}
+          connectedIds={connectedIds}
+          connectingId={connectingId}
+          loadingDbKeys={loadingDbKeys}
+          connRefreshEpoch={connRefreshEpoch}
+          onConnect={(c) => connectAndOpen(c, true)}
+          onOpenConnectionOverview={openConnectionOverview}
+          onOpenDatabaseOverview={(conn, database, kindFilter = 'all') => {
+            setActiveConnId(conn.id);
+            const dbNode = treesRef.current[conn.id]?.databases.find((d) => d.name === database);
+            if (dbNode?.tablesLoaded === false) {
+              void handleLoadDatabaseTables(conn.id, database);
+            }
+            const tabId = `db:${conn.id}:${database}`;
+            setTabs((prev) => {
+              const existing = prev.find((t) => t.id === tabId);
+              if (existing) {
+                return prev.map((t) =>
+                  t.id === tabId ? { ...t, overviewKindFilter: kindFilter } : t,
+                );
+              }
+              return [
+                ...prev,
+                {
+                  id: tabId,
+                  kind: 'db-overview',
+                  title: database,
+                  connectionId: conn.id,
+                  driver: conn.driver,
+                  database,
+                  overviewKindFilter: kindFilter,
+                },
+              ];
+            });
+            setActiveTabId(tabId);
+          }}
+          onNotify={notify}
+          onOpenRedisDb={(conn, dbName) => {
+            setActiveConnId(conn.id);
+            openOrFocusTab({
+              id: `redis:${conn.id}:${dbName}`,
+              kind: 'redis',
+              title: `${conn.name} · ${dbName}`,
+              connectionId: conn.id,
+              driver: 'redis',
+              database: dbName,
+            });
+          }}
+          onSelectConnection={(id) => setActiveConnId(id)}
+          onDisconnect={handleDisconnect}
+          onRefreshTree={handleRefreshTree}
+          onLoadDatabaseTables={handleLoadDatabaseTables}
+          onEditConnection={(c) => {
+            if (connectingId === c.id) {
+              notify(`连接 "${c.name}" 正在建立中，请稍候再编辑`, true);
+              return;
+            }
+            setEditingConn(c);
+            setConnModalOpen(true);
+          }}
+          onDeleteConnection={handleDeleteConnection}
+          onOpenTableData={(conn, database, tableName) => {
+            setActiveConnId(conn.id);
+            openOrFocusTab({
+              id: `data:${conn.id}:${database}:${tableName}`,
+              kind: 'data',
+              title: tableName,
+              connectionId: conn.id,
+              driver: conn.driver,
+              database,
+              tableName,
+            });
+          }}
+          onOpenTableDesigner={(conn, database, tableName) => {
+            setActiveConnId(conn.id);
+            openOrFocusTab({
+              id: `designer:${conn.id}:${database}:${tableName}`,
+              kind: 'designer',
+              title: `结构 · ${tableName}`,
+              connectionId: conn.id,
+              driver: conn.driver,
+              database,
+              tableName,
+            });
+          }}
+          onRenameTable={(conn, database, tableName) =>
+            setRenameTableTarget({ conn, database, tableName })
+          }
+          onNewTable={(conn, database) => {
+            setActiveConnId(conn.id);
+            openOrFocusTab({
+              id: `newtable:${conn.id}:${database}:${Date.now()}`,
+              kind: 'designer',
+              title: `新建表 · ${database}`,
+              connectionId: conn.id,
+              driver: conn.driver,
+              database,
+              tableName: 'new_table',
+              isNewTable: true,
+            });
+          }}
+          onNewDatabase={(conn) => {
+            setActiveConnId(conn.id);
+            setCreateDbConn(conn);
+          }}
+          onDropDatabase={handleDropDatabase}
+          onDropTable={handleDropTable}
+          onNewSqlForConn={(conn, db, initialSql) => openSqlTab(conn, db, initialSql)}
+          onImportData={(conn, database, tableName) =>
+            openTransferModal('import', conn, database, tableName)
+          }
+          onExportData={(conn, database, tableName) =>
+            openTransferModal('export', conn, database, tableName)
+          }
+        />
+
+        <main className="workspace-island flex-1 min-w-0 min-h-0 flex flex-col">
+          {activeConn?.env === 'prod' && (
+            <div
+              className="px-4 py-1.5 border-b flex items-center justify-between text-xs font-medium shrink-0"
+              style={{
+                background: 'var(--danger-soft)',
+                color: 'var(--danger)',
+                borderColor: 'var(--border-color)',
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle size={14} />
+                <span>
+                  <strong>生产环境警示 (PROD)：</strong>所有数据修改与 DDL 变更将强制弹出 SQL 预览与二次确认。
+                </span>
+              </span>
+              <span className="font-mono font-bold">SAFE MODE</span>
+            </div>
+          )}
+
+          {tabs.length > 0 && (
+            <WorkspaceTabs
+              tabs={tabs}
+              activeTabId={activeTabId}
+              onSelectTab={(id) => {
+                setActiveTabId(id);
+                const picked = tabs.find((t) => t.id === id);
+                if (picked) setActiveConnId(picked.connectionId);
+              }}
+              onCloseTab={handleCloseTab}
+              onCloseOtherTabs={handleCloseOtherTabs}
+              onCloseLeftTabs={handleCloseLeftTabs}
+              onCloseRightTabs={handleCloseRightTabs}
+              onCloseAllTabs={handleCloseAllTabs}
+              onNewQueryTab={() => openSqlTab(activeConn)}
+            />
+          )}
+
+          {/* Active Tab Content (all open tabs stay mounted to preserve state) */}
+          {tabs.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
+              <div
+                className="w-14 h-14 rounded-2xl flex items-center justify-center border"
+                style={{
+                  background: 'var(--accent-soft)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--accent)',
+                }}
+              >
+                <Database size={28} />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold">欢迎使用 FerroDB Studio</h2>
+                <p className="text-xs max-w-md" style={{ color: 'var(--text-muted)' }}>
+                  从左侧选择已保存的连接与数据表，或新建 MySQL / PostgreSQL / SQLite / Redis / SQL Server 连接开始工作。
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingConn(null);
+                    setConnModalOpen(true);
+                  }}
+                  className="btn-ferro btn-ferro-accent"
+                >
+                  <Plus size={14} />
+                  <span>新建连接</span>
+                </button>
+                <button type="button" onClick={() => setCmdOpen(true)} className="btn-ferro">
+                  打开 Ctrl+K 命令面板
+                </button>
+              </div>
+            </div>
+          ) : (
+            tabs.map((tab) => {
+              const tabConn = connections.find((c) => c.id === tab.connectionId);
+              if (!tabConn) return null;
+              const isVisible = tab.id === activeTabId;
+
+              return (
+                <div
+                  key={tab.id}
+                  className={isVisible ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}
+                >
+                  {tab.kind === 'data' && tab.tableName && (
+                    <DataGridView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      tableName={tab.tableName}
+                      onMetricsChange={updateTabMetrics}
+                      onOpenDesigner={() =>
+                        openOrFocusTab({
+                          id: `designer:${tabConn.id}:${tab.database}:${tab.tableName}`,
+                          kind: 'designer',
+                          title: `结构 · ${tab.tableName}`,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName: tab.tableName,
+                        })
+                      }
+                      onOpenImport={() =>
+                        setTransferState({
+                          open: true,
+                          mode: 'import',
+                          conn: tabConn,
+                          database: tab.database,
+                          table: tab.tableName,
+                        })
+                      }
+                      onOpenExport={(sql) =>
+                        setTransferState({
+                          open: true,
+                          mode: 'export',
+                          conn: tabConn,
+                          database: tab.database,
+                          table: tab.tableName,
+                          sql,
+                        })
+                      }
+                      onRequestProdConfirm={(sqlPreview, onConfirm) =>
+                        setConfirmState({ open: true, isProd: true, sql: sqlPreview, onConfirm })
+                      }
+                      onShowSqlPreview={(sqlPreview, onConfirm) =>
+                        setConfirmState({ open: true, isProd: false, sql: sqlPreview, onConfirm })
+                      }
+                      onNotify={notify}
+                      footerExtra={notificationBellNode}
+                    />
+                  )}
+
+                  {tab.kind === 'sql' && (
+                    <SqlWorkbenchView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      connections={sqlConnections}
+                      connectedIds={connectedIds}
+                      connectingId={connectingId}
+                      database={tab.database}
+                      initialSql={tab.initialSql}
+                      objectTree={trees[tabConn.id]}
+                      polarity={polarity}
+                      onChangeTarget={handleChangeSqlTabTarget}
+                      onConnectConn={(c) => void connectAndOpen(c, false)}
+                      onSqlChange={handleSqlDraftChange}
+                      onMetricsChange={updateTabMetrics}
+                      onOpenExportResult={(snapshot) =>
+                        setTransferState({
+                          open: true,
+                          mode: 'export',
+                          sql: snapshot.sql,
+                          resultSnapshot: snapshot,
+                        })
+                      }
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {tab.kind === 'designer' && tab.tableName && (
+                    <TableDesignerView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      tableName={tab.tableName}
+                      isNewTable={tab.isNewTable}
+                      onMetricsChange={updateTabMetrics}
+                      onTableCreatedOrAltered={(createdTableName) => {
+                        if (tab.database) {
+                          void handleLoadDatabaseTables(tabConn.id, tab.database, true);
+                        } else {
+                          void handleRefreshTree(tabConn.id);
+                        }
+                        if (tab.isNewTable && createdTableName) {
+                          const dataTabId = `data:${tabConn.id}:${tab.database ?? ''}:${createdTableName}`;
+                          const nextDataTab: WorkspaceTab = {
+                            id: dataTabId,
+                            kind: 'data',
+                            title: createdTableName,
+                            connectionId: tabConn.id,
+                            driver: tabConn.driver,
+                            database: tab.database,
+                            tableName: createdTableName,
+                          };
+                          setTabs((prev) => {
+                            const alreadyExists = prev.some((t) => t.id === dataTabId);
+                            if (alreadyExists) {
+                              return prev.filter((t) => t.id !== tab.id);
+                            }
+                            return prev.map((t) => (t.id === tab.id ? nextDataTab : t));
+                          });
+                          setActiveTabId(dataTabId);
+                          setMetricsByTab((prev) => {
+                            if (!(tab.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[tab.id];
+                            return next;
+                          });
+                        }
+                      }}
+                      onRequestRename={
+                        !tab.isNewTable
+                          ? () =>
+                              setRenameTableTarget({
+                                conn: tabConn,
+                                database: tab.database,
+                                tableName: tab.tableName!,
+                              })
+                          : undefined
+                      }
+                      onRequestProdConfirm={(ddlSql, onConfirm) =>
+                        setConfirmState({ open: true, isProd: true, sql: ddlSql, onConfirm })
+                      }
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {tab.kind === 'conn-overview' && (
+                    <ConnectionOverviewView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      tree={trees[tabConn.id]}
+                      onMetricsChange={updateTabMetrics}
+                      onOpenDatabase={(database) => {
+                        if (tabConn.driver === 'redis') {
+                          openOrFocusTab({
+                            id: `redis:${tabConn.id}:${database}`,
+                            kind: 'redis',
+                            title: `${tabConn.name} · ${database}`,
+                            connectionId: tabConn.id,
+                            driver: 'redis',
+                            database,
+                          });
+                          return;
+                        }
+                        const dbNode = treesRef.current[tabConn.id]?.databases.find(
+                          (d) => d.name === database,
+                        );
+                        if (dbNode?.tablesLoaded === false) {
+                          void handleLoadDatabaseTables(tabConn.id, database);
+                        }
+                        openOrFocusTab({
+                          id: `db:${tabConn.id}:${database}`,
+                          kind: 'db-overview',
+                          title: database,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database,
+                        });
+                      }}
+                      onNewDatabase={() => setCreateDbConn(tabConn)}
+                      onDropDatabase={(database) => handleDropDatabase(tabConn, database)}
+                      onNewQuery={(database) => openSqlTab(tabConn, database)}
+                      onRefreshTree={() => void handleRefreshTree(tabConn.id)}
+                    />
+                  )}
+
+                  {tab.kind === 'db-overview' && tab.database && (
+                    <DatabaseOverviewView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      dbNode={trees[tabConn.id]?.databases.find((d) => d.name === tab.database)}
+                      isLoadingTables={loadingDbKeys.has(`${tabConn.id}:${tab.database}`)}
+                      initialKindFilter={tab.overviewKindFilter}
+                      onMetricsChange={updateTabMetrics}
+                      onEnsureTablesLoaded={() =>
+                        void handleLoadDatabaseTables(tabConn.id, tab.database!)
+                      }
+                      onRefreshTables={() =>
+                        void handleLoadDatabaseTables(tabConn.id, tab.database!, true)
+                      }
+                      onOpenTableData={(tableName) =>
+                        openOrFocusTab({
+                          id: `data:${tabConn.id}:${tab.database}:${tableName}`,
+                          kind: 'data',
+                          title: tableName,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName,
+                        })
+                      }
+                      onOpenTableDesigner={(tableName) =>
+                        openOrFocusTab({
+                          id: `designer:${tabConn.id}:${tab.database}:${tableName}`,
+                          kind: 'designer',
+                          title: `结构 · ${tableName}`,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName,
+                        })
+                      }
+                      onRenameTable={(tableName) =>
+                        setRenameTableTarget({
+                          conn: tabConn,
+                          database: tab.database,
+                          tableName,
+                        })
+                      }
+                      onNewTable={() =>
+                        openOrFocusTab({
+                          id: `newtable:${tabConn.id}:${tab.database}:${Date.now()}`,
+                          kind: 'designer',
+                          title: `新建表 · ${tab.database}`,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName: 'new_table',
+                          isNewTable: true,
+                        })
+                      }
+                      onDropTable={(tableName, tableKind) =>
+                        handleDropTable(tabConn, tab.database!, tableName, tableKind)
+                      }
+                      onNewQuery={(initialSql) => openSqlTab(tabConn, tab.database, initialSql)}
+                      onOpenImport={() =>
+                        setTransferState({
+                          open: true,
+                          mode: 'import',
+                          conn: tabConn,
+                          database: tab.database,
+                        })
+                      }
+                      onOpenExport={(tableName) =>
+                        setTransferState({
+                          open: true,
+                          mode: 'export',
+                          conn: tabConn,
+                          database: tab.database,
+                          table: tableName,
+                        })
+                      }
+                    />
+                  )}
+
+                  {tab.kind === 'redis' && (
+                    <RedisBrowserView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      onMetricsChange={updateTabMetrics}
+                      onNotify={notify}
+                    />
+                  )}
+                </div>
+              );
+            })
+          )}
+
+          {activeTab?.kind !== 'data' && (
+            <ExecutionCapsule metrics={activeMetrics} rightExtra={notificationBellNode} />
+          )}
+        </main>
+      </div>
+
+      <ConnectionModal
+        open={connModalOpen}
+        editingConn={editingConn}
+        onClose={() => setConnModalOpen(false)}
+        onSaved={async (saved) => {
+          const list = await api.listConnections();
+          setConnections(list);
+          const wasConnected = connectedIds.has(saved.id);
+          const driverChanged = Boolean(
+            editingConn && editingConn.id === saved.id && editingConn.driver !== saved.driver,
+          );
+
+          setTabs((prev) => {
+            if (driverChanged) {
+              return prev.filter((t) => t.connectionId !== saved.id);
+            }
+            return prev.map((t) => {
+              if (t.connectionId !== saved.id) return t;
+              let title = t.title;
+              if (t.kind === 'conn-overview') title = saved.name;
+              else if (t.kind === 'sql') title = `查询 · ${saved.name}`;
+              else if (t.kind === 'redis') title = `${saved.name} · ${t.database ?? 'db0'}`;
+              return { ...t, driver: saved.driver, title };
+            });
+          });
+
+          if (wasConnected) {
+            const refreshed = await connectAndOpen(saved, driverChanged, true);
+            if (refreshed) {
+              notify(`连接 "${saved.name}" 已保存并刷新连接`);
+            }
+          } else {
+            notify(`连接 "${saved.name}" 已加密保存`);
+            void connectAndOpen(saved, true, false);
+          }
+        }}
+      />
+
+      <ImportExportModal
+        open={transferState.open}
+        initialMode={transferState.mode}
+        conn={transferConn}
+        objectTree={transferConn ? trees[transferConn.id] : undefined}
+        defaultDatabase={transferState.database}
+        defaultTable={transferState.table}
+        defaultSql={transferState.sql}
+        resultSnapshot={transferState.resultSnapshot}
+        onClose={() => setTransferState((s) => ({ ...s, open: false }))}
+        onNotify={notify}
+        onCompleted={() => {
+          if (!transferConn) return;
+          if (transferState.database) {
+            void handleLoadDatabaseTables(transferConn.id, transferState.database, true);
+          } else {
+            void handleRefreshTree(transferConn.id);
+          }
+        }}
+      />
+
+      <CommandPalette
+        open={cmdOpen}
+        commands={paletteCommands}
+        onClose={() => setCmdOpen(false)}
+      />
+
+      <ConfirmProdModal
+        open={confirmState.open}
+        isProd={confirmState.isProd}
+        sqlPreview={confirmState.sql}
+        description={confirmState.description}
+        title={confirmState.title}
+        danger={confirmState.danger}
+        requiredWord={confirmState.requiredWord}
+        confirmLabel={confirmState.confirmLabel}
+        confirmPrompt={confirmState.confirmPrompt}
+        onClose={() => setConfirmState((s) => ({ ...s, open: false }))}
+        onConfirm={confirmState.onConfirm}
+      />
+
+      <CreateDatabaseModal
+        open={createDbConn !== null}
+        conn={createDbConn}
+        onClose={() => setCreateDbConn(null)}
+        onNotify={notify}
+        onCreated={async (conn, dbName) => {
+          const tree = await api.listObjectTree(conn.id);
+          setTrees((prev) => ({ ...prev, [conn.id]: tree }));
+          notify(`已创建数据库 "${dbName}"`);
+        }}
+      />
+
+      <RenameTableModal
+        open={renameTableTarget !== null}
+        conn={renameTableTarget?.conn ?? null}
+        database={renameTableTarget?.database}
+        tableName={renameTableTarget?.tableName ?? ''}
+        onClose={() => setRenameTableTarget(null)}
+        onNotify={notify}
+        onRenamed={async (conn, database, oldTableName, newFullTableName) => {
+          if (database) {
+            await handleLoadDatabaseTables(conn.id, database, true);
+          } else {
+            await handleRefreshTree(conn.id);
+          }
+
+          let redirectedActiveId: string | null = null;
+          setTabs((prev) =>
+            prev.map((t) => {
+              if (
+                t.connectionId === conn.id &&
+                t.database === database &&
+                t.tableName === oldTableName &&
+                (t.kind === 'data' || (t.kind === 'designer' && !t.isNewTable))
+              ) {
+                const nextId =
+                  t.kind === 'data'
+                    ? `data:${conn.id}:${database ?? ''}:${newFullTableName}`
+                    : `designer:${conn.id}:${database ?? ''}:${newFullTableName}`;
+                const nextTitle =
+                  t.kind === 'data' ? newFullTableName : `结构 · ${newFullTableName}`;
+                if (activeTabIdRef.current === t.id) {
+                  redirectedActiveId = nextId;
+                }
+                return {
+                  ...t,
+                  id: nextId,
+                  title: nextTitle,
+                  tableName: newFullTableName,
+                };
+              }
+              return t;
+            }),
+          );
+          if (redirectedActiveId) {
+            setActiveTabId(redirectedActiveId);
+          }
+          notify(`已将表 "${oldTableName}" 重命名为 "${newFullTableName}"`);
+        }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        initialUpdate={availableUpdate}
+        onClose={() => setUpdateModalOpen(false)}
+        onUpdateFound={setAvailableUpdate}
+      />
+
+      {/* Global Notification Toasts & History Center (above all modals) */}
+      <NotificationCenter
+        activeToasts={activeToasts}
+        history={notificationHistory}
+        historyOpen={historyOpen}
+        onDismissToast={(id) =>
+          setActiveToasts((prev) => prev.filter((item) => item.id !== id))
+        }
+        onDismissAllToasts={() => setActiveToasts([])}
+        onCloseHistory={() => setHistoryOpen(false)}
+        onRemoveHistoryItem={(id) =>
+          setNotificationHistory((prev) => prev.filter((item) => item.id !== id))
+        }
+        onClearHistory={() => setNotificationHistory([])}
+      />
+    </div>
+  );
+};
