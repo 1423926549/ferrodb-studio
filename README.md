@@ -59,15 +59,42 @@
 
 ## 本地开发与源码构建
 
-如需从源码运行或打包调试版本，需提前安装 **Node.js 20+** 与 **Rust (stable)**：
+### 环境要求
+
+| 依赖 | 版本 | 说明 |
+| :--- | :--- | :--- |
+| **Node.js** | **22 LTS** | 与 GitHub Actions 一致，`package-lock.json` 基于该版本生成 |
+| **Rust** | stable | 推荐 `x86_64-pc-windows-gnu`（与作者环境一致）；也可使用 `x86_64-pc-windows-msvc` |
+| **MinGW-w64** | GCC 14+ | 仅 GNU 工具链需要，提供 `gcc.exe` 供链接使用 |
+| **WebView2 Runtime** | 任意新版 | Windows 11 自带；Windows 10 需安装 Evergreen Runtime |
+
+### 安装依赖
 
 ```powershell
-# 安装前端依赖
-npm install
+# 严格按锁文件安装；不要用 npm install，避免改动 package-lock.json
+npm ci
+```
 
-# 启动本地开发模式
+### 启动开发模式
+
+```powershell
 npm run tauri dev
+```
 
-# 构建生产安装包
+首次启动需要编译全部 Rust 依赖，约 **10~20 分钟**；之后修改前端代码会热更新，修改 Rust 代码会自动重启（增量编译通常 10~60 秒）。
+
+> **GNU 工具链提示**：若使用 `x86_64-pc-windows-gnu`，请确保 `gcc.exe` 已加入 `PATH`，否则会出现 `error: linker 'cc' not found`。作者本地使用 WinLibs 提供的 MinGW-w64（GCC 14.x）。
+>
+> 本地可以自行维护一个 `dev.ps1` 之类的启动脚本用于注入 `%USERPROFILE%\.cargo\bin` 与 MinGW 的路径；该类脚本已被 `.gitignore` 忽略，请勿提交。
+
+### 构建生产安装包
+
+```powershell
 npm run tauri build
 ```
+
+> 生成带签名的安装包需要配置 `TAURI_SIGNING_PRIVATE_KEY`；普通贡献者本地验证可执行 `npm run tauri build -- --no-bundle`，只编译可执行文件，不生成安装包。
+
+### 关闭窗口的行为
+
+点击窗口关闭按钮**不会退出进程**，而是最小化到**系统托盘**；如需彻底退出，请右键托盘图标选择「退出」。
