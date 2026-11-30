@@ -1473,7 +1473,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       </div>
 
       <div
-        className="px-3 py-2 border-t flex items-center justify-between text-xs"
+        className="h-[46px] px-3 shrink-0 border-t flex items-center justify-between text-xs"
         style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
       >
         <span className="flex items-center gap-1.5">

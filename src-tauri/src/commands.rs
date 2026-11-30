@@ -20,6 +20,7 @@ use crate::transfer::{
 };
 use chrono::Utc;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -52,7 +53,10 @@ pub struct AppState {
     pub active_transfers: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
 }
 
-async fn establish_driver(cfg: &ConnectionConfig) -> anyhow::Result<(DriverHandle, Option<ActiveTunnel>)> {
+async fn establish_driver(
+    cfg: &ConnectionConfig,
+    data_dir: &Path,
+) -> anyhow::Result<(DriverHandle, Option<ActiveTunnel>)> {
     if cfg.driver == DbDriver::Sqlite {
         let drv = SqliteDriver::connect(cfg).await?;
         return Ok((DriverHandle::Sql(Arc::new(drv)), None));
@@ -73,7 +77,8 @@ async fn establish_driver(cfg: &ConnectionConfig) -> anyhow::Result<(DriverHandl
                 DbDriver::Sqlite => 0,
             };
             let remote_port = cfg.port.unwrap_or(default_port);
-            Some(ActiveTunnel::start(ssh, remote_host, remote_port).await?)
+            let known_hosts_path = data_dir.join("ssh_known_hosts.json");
+            Some(ActiveTunnel::start(ssh, remote_host, remote_port, &known_hosts_path).await?)
         } else {
             None
         }
@@ -166,7 +171,10 @@ pub async fn delete_connection(state: State<'_, AppState>, connection_id: String
 }
 
 #[tauri::command]
-pub async fn test_connection(input: ConnectionInput) -> Result<TestConnectionResult, String> {
+pub async fn test_connection(
+    state: State<'_, AppState>,
+    input: ConnectionInput,
+) -> Result<TestConnectionResult, String> {
     let start = Instant::now();
     let cfg = ConnectionConfig {
         id: input.id.unwrap_or_else(|| "test".to_string()),
@@ -185,7 +193,7 @@ pub async fn test_connection(input: ConnectionInput) -> Result<TestConnectionRes
         created_at: Utc::now().to_rfc3339(),
     };
 
-    match establish_driver(&cfg).await {
+    match establish_driver(&cfg, state.storage.data_dir()).await {
         Ok((handle, tunnel)) => {
             let ver_res = match &handle {
                 DriverHandle::Sql(d) => d.test_ping().await,
@@ -246,7 +254,7 @@ pub async fn connect_session(
         }
     }
 
-    let (handle, tunnel) = establish_driver(&cfg)
+    let (handle, tunnel) = establish_driver(&cfg, state.storage.data_dir())
         .await
         .map_err(|e| format!("{e:#}"))?;
 
@@ -331,7 +339,47 @@ pub async fn fetch_table_page(
     req: PageQueryRequest,
 ) -> Result<QueryResult, String> {
     let drv = get_sql_driver(&state, &req.connection_id).await?;
-    drv.fetch_table_page(&req).await.map_err(|e| format!("{e:#}"))
+    let query_id = req
+        .query_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let cancel_ctx = QueryCancelContext::new();
+    let db_cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut aq = state.active_queries.write().await;
+        aq.insert(
+            query_id.clone(),
+            ActiveQueryState {
+                cancel: cancel_ctx.clone(),
+                db_cancelled: db_cancelled.clone(),
+                driver: drv.driver_kind(),
+            },
+        );
+    }
+
+    let cancel_wait = cancel_ctx.clone();
+    let res = tokio::select! {
+        biased;
+        _ = cancel_wait.wait_cancelled() => Err(anyhow::anyhow!("查询已取消")),
+        out = drv.fetch_table_page_cancellable(&req, Some(cancel_ctx.clone())) => out,
+    };
+
+    {
+        let mut aq = state.active_queries.write().await;
+        aq.remove(&query_id);
+    }
+
+    if cancel_ctx.is_cancelled() {
+        if db_cancelled.load(Ordering::SeqCst) {
+            Err("查询已在数据库服务端取消".to_string())
+        } else {
+            Err("已停止等待查询结果（当前连接引擎未确认服务端终止）".to_string())
+        }
+    } else {
+        res.map_err(|e| format!("{e:#}"))
+    }
 }
 
 #[tauri::command]

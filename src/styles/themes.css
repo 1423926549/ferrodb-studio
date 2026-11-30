@@ -388,11 +388,13 @@
   /* Docked Bottom Status Bar (no overlap on content) */
   .execution-capsule-bar {
     flex-shrink: 0;
+    height: 46px;
+    min-height: 46px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 7px 14px;
+    padding: 0 16px;
     border-top: 1px solid var(--border-color);
     background: var(--island-bg);
     font-size: 12px;
@@ -604,4 +606,19 @@
 .nice-scroll::-webkit-scrollbar-track,
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-track {
   background: transparent;
+}
+
+@keyframes ferro-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.ferro-loading-bar {
+  width: 30%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: ferro-indeterminate 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }

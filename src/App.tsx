@@ -1241,25 +1241,6 @@ export const App: React.FC = () => {
                           tableName: tab.tableName,
                         })
                       }
-                      onOpenImport={() =>
-                        setTransferState({
-                          open: true,
-                          mode: 'import',
-                          conn: tabConn,
-                          database: tab.database,
-                          table: tab.tableName,
-                        })
-                      }
-                      onOpenExport={(sql) =>
-                        setTransferState({
-                          open: true,
-                          mode: 'export',
-                          conn: tabConn,
-                          database: tab.database,
-                          table: tab.tableName,
-                          sql,
-                        })
-                      }
                       onRequestProdConfirm={(sqlPreview, onConfirm) =>
                         setConfirmState({ open: true, isProd: true, sql: sqlPreview, onConfirm })
                       }

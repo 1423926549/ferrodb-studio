@@ -168,6 +168,8 @@ pub struct PageQueryRequest {
     pub sort_column: Option<String>,
     pub sort_dir: Option<String>,
     pub where_clause: Option<String>,
+    #[serde(default)]
+    pub query_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

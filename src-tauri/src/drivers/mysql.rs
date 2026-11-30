@@ -85,6 +85,21 @@ impl MysqlDriver {
     }
 }
 
+fn decode_mysql_text(row: &MySqlRow, idx: usize) -> Result<String> {
+    if let Ok(s) = row.try_get::<String, _>(idx) {
+        return Ok(s);
+    }
+    let bytes = row.try_get::<Vec<u8>, _>(idx)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn decode_mysql_opt_text(row: &MySqlRow, idx: usize) -> Result<Option<String>> {
+    if row.try_get_raw(idx)?.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(decode_mysql_text(row, idx)?))
+}
+
 fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> Value {
     let raw = match row.try_get_raw(idx) {
         Ok(r) => r,
@@ -188,9 +203,10 @@ fn mysql_rows_to_result(
 #[async_trait]
 impl SqlDatabaseDriver for MysqlDriver {
     async fn test_ping(&self) -> Result<String> {
-        let ver: String = sqlx::query_scalar("SELECT VERSION()")
+        let row = sqlx::query("SELECT VERSION()")
             .fetch_one(&self.pool)
             .await?;
+        let ver = decode_mysql_text(&row, 0)?;
         Ok(format!("MySQL {ver}"))
     }
 
@@ -198,9 +214,13 @@ impl SqlDatabaseDriver for MysqlDriver {
         let db_names: Vec<String> = if let Some(db) = &self.default_db {
             vec![db.clone()]
         } else {
-            let all: Vec<String> = sqlx::query_scalar("SHOW DATABASES")
+            let rows = sqlx::query("SHOW DATABASES")
                 .fetch_all(&self.pool)
                 .await?;
+            let mut all = Vec::with_capacity(rows.len());
+            for row in &rows {
+                all.push(decode_mysql_text(row, 0)?);
+            }
             all.into_iter()
                 .filter(|d| !matches!(d.as_str(), "information_schema" | "mysql" | "performance_schema" | "sys"))
                 .collect()
@@ -223,7 +243,7 @@ impl SqlDatabaseDriver for MysqlDriver {
     }
 
     async fn list_database_tables(&self, database: &str) -> Result<Vec<TableObject>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows = sqlx::query(
             "SELECT CAST(TABLE_NAME AS CHAR), IF(TABLE_TYPE = 'VIEW', 'view', 'table') \
              FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME",
         )
@@ -231,14 +251,15 @@ impl SqlDatabaseDriver for MysqlDriver {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|(name, kind)| TableObject {
-                name,
-                kind,
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(TableObject {
+                name: decode_mysql_text(row, 0)?,
+                kind: decode_mysql_text(row, 1)?,
                 row_estimate: None,
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     async fn get_table_schema(&self, database: Option<&str>, table_name: &str) -> Result<TableSchema> {
@@ -247,7 +268,7 @@ impl SqlDatabaseDriver for MysqlDriver {
             .context("MySQL 查询表结构需要指定数据库名称")?
             .to_string();
 
-        let col_rows: Vec<(String, String, String, String, Option<String>, String, String)> = sqlx::query_as(
+        let col_rows = sqlx::query(
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
              CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_COMMENT AS CHAR) \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
@@ -257,26 +278,31 @@ impl SqlDatabaseDriver for MysqlDriver {
         .fetch_all(&self.pool)
         .await?;
 
-        let columns: Vec<ColumnDef> = col_rows
-            .into_iter()
-            .map(|(name, data_type, col_type, nullable, default_value, key, comment)| {
-                let length = col_type
-                    .split_once('(')
-                    .and_then(|(_, rest)| rest.strip_suffix(')'))
-                    .map(|s| s.to_string());
-                ColumnDef {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    length,
-                    nullable: nullable.eq_ignore_ascii_case("YES"),
-                    is_primary_key: key.eq_ignore_ascii_case("PRI"),
-                    default_value,
-                    comment: if comment.is_empty() { None } else { Some(comment) },
-                }
-            })
-            .collect();
+        let mut columns: Vec<ColumnDef> = Vec::with_capacity(col_rows.len());
+        for row in &col_rows {
+            let name = decode_mysql_text(row, 0)?;
+            let data_type = decode_mysql_text(row, 1)?;
+            let col_type = decode_mysql_text(row, 2)?;
+            let nullable = decode_mysql_text(row, 3)?;
+            let default_value = decode_mysql_opt_text(row, 4)?;
+            let key = decode_mysql_text(row, 5)?;
+            let comment = decode_mysql_text(row, 6)?;
+            let length = col_type
+                .split_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .map(|s| s.to_string());
+            columns.push(ColumnDef {
+                name,
+                data_type: data_type.to_uppercase(),
+                length,
+                nullable: nullable.eq_ignore_ascii_case("YES"),
+                is_primary_key: key.eq_ignore_ascii_case("PRI"),
+                default_value,
+                comment: if comment.is_empty() { None } else { Some(comment) },
+            });
+        }
 
-        let idx_rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+        let idx_rows = sqlx::query(
             "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), CAST(COLUMN_NAME AS CHAR), CAST(INDEX_TYPE AS CHAR) \
              FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
         )
@@ -286,7 +312,11 @@ impl SqlDatabaseDriver for MysqlDriver {
         .await?;
 
         let mut indexes: Vec<IndexDef> = Vec::new();
-        for (name, non_unique, col, method) in idx_rows {
+        for row in &idx_rows {
+            let name = decode_mysql_text(row, 0)?;
+            let non_unique: i64 = row.try_get(1)?;
+            let col = decode_mysql_text(row, 2)?;
+            let method = decode_mysql_text(row, 3)?;
             if let Some(existing) = indexes.iter_mut().find(|i| i.name == name) {
                 existing.columns.push(col);
             } else {
@@ -304,7 +334,7 @@ impl SqlDatabaseDriver for MysqlDriver {
             .fetch_optional(&self.pool)
             .await
         {
-            Ok(Some(row)) => row.try_get::<String, _>(1).unwrap_or_else(|_| {
+            Ok(Some(row)) => decode_mysql_text(&row, 1).unwrap_or_else(|_| {
                 generate_create_table_sql(DbDriver::Mysql, table_name, &columns, &indexes)
             }),
             _ => generate_create_table_sql(DbDriver::Mysql, table_name, &columns, &indexes),
@@ -320,6 +350,14 @@ impl SqlDatabaseDriver for MysqlDriver {
     }
 
     async fn fetch_table_page(&self, req: &PageQueryRequest) -> Result<QueryResult> {
+        self.fetch_table_page_cancellable(req, None).await
+    }
+
+    async fn fetch_table_page_cancellable(
+        &self,
+        req: &PageQueryRequest,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
         let start = Instant::now();
         let schema = self
             .get_table_schema(req.database.as_deref(), &req.table_name)
@@ -330,6 +368,20 @@ impl SqlDatabaseDriver for MysqlDriver {
             .filter(|c| c.is_primary_key)
             .map(|c| c.name.clone())
             .collect();
+
+        let mut conn = self.pool.acquire().await?;
+        if let Some(ctx) = &cancel {
+            if let Ok(tid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
+                .fetch_one(&mut *conn)
+                .await
+            {
+                let mut guard = ctx.server_handle.lock().await;
+                *guard = Some(ServerCancelHandle::Mysql {
+                    pool: self.pool.clone(),
+                    thread_id: tid,
+                });
+            }
+        }
 
         let qtable = self.qualify_table(req.database.as_deref(), &req.table_name);
         let where_sql = req
@@ -348,7 +400,7 @@ impl SqlDatabaseDriver for MysqlDriver {
                 )
                 .bind(db)
                 .bind(&req.table_name)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .ok()
                 .flatten()
@@ -364,7 +416,16 @@ impl SqlDatabaseDriver for MysqlDriver {
             Some(n) => n,
             None => {
                 let count_sql = format!("SELECT COUNT(*) FROM {qtable}{where_sql}");
-                sqlx::query_scalar(&count_sql).fetch_one(&self.pool).await?
+                let fut = sqlx::query_scalar(&count_sql).fetch_one(&mut *conn);
+                if let Some(ctx) = &cancel {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.wait_cancelled() => anyhow::bail!("查询已取消"),
+                        res = fut => res?,
+                    }
+                } else {
+                    fut.await?
+                }
             }
         };
 
@@ -383,7 +444,16 @@ impl SqlDatabaseDriver for MysqlDriver {
         let page_size = req.page_size.clamp(1, 1000);
         let offset = (page - 1) * page_size;
         let query_sql = format!("SELECT * FROM {qtable}{where_sql}{order_sql} LIMIT {page_size} OFFSET {offset}");
-        let rows = sqlx::query(&query_sql).fetch_all(&self.pool).await?;
+        let rows_fut = sqlx::query(&query_sql).fetch_all(&mut *conn);
+        let rows = if let Some(ctx) = &cancel {
+            tokio::select! {
+                biased;
+                _ = ctx.wait_cancelled() => anyhow::bail!("查询已取消"),
+                res = rows_fut => res?,
+            }
+        } else {
+            rows_fut.await?
+        };
         let elapsed = start.elapsed().as_millis() as u64;
 
         let mut res = mysql_rows_to_result(rows, &pk_set, elapsed, Some(total.max(0) as u64), Vec::new());

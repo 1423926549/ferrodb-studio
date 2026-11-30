@@ -1,15 +1,111 @@
 use crate::models::SshConfig;
+use crate::storage::write_file_atomic;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use chrono::Utc;
 use russh::client;
 use russh_keys::key::PublicKey;
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-struct ClientHandler;
+static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+    pub first_seen_at: String,
+}
+
+pub struct SshKnownHostsStore {
+    path: PathBuf,
+}
+
+impl SshKnownHostsStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn verify_or_trust(
+        &self,
+        host_id: &str,
+        algorithm: &str,
+        fingerprint_sha256: &str,
+    ) -> Result<()> {
+        verify_or_trust_host_key(&self.path, host_id, algorithm, fingerprint_sha256)
+    }
+}
+
+pub fn verify_or_trust_host_key(
+    known_hosts_path: &Path,
+    host_id: &str,
+    algorithm: &str,
+    fingerprint_sha256: &str,
+) -> Result<()> {
+    let _guard = KNOWN_HOSTS_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SSH known_hosts 锁状态异常"))?;
+
+    let mut entries: BTreeMap<String, KnownHostEntry> = if known_hosts_path.exists() {
+        let raw = fs::read_to_string(known_hosts_path)
+            .with_context(|| format!("读取 SSH known_hosts 失败: {}", known_hosts_path.display()))?;
+        if raw.trim().is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str(&raw).with_context(|| {
+                format!("解析 SSH known_hosts 失败: {}", known_hosts_path.display())
+            })?
+        }
+    } else {
+        BTreeMap::new()
+    };
+
+    if let Some(existing) = entries.get(host_id) {
+        if existing.fingerprint_sha256 == fingerprint_sha256 {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "SSH 主机公钥指纹不匹配，已拒绝连接！\n\
+             目标主机: {host_id}\n\
+             已记录指纹: {} ({})\n\
+             服务端当前指纹: {} ({})\n\
+             如确认服务器已重装或更换密钥，请检查并更新文件: {}",
+            existing.fingerprint_sha256,
+            existing.algorithm,
+            fingerprint_sha256,
+            algorithm,
+            known_hosts_path.display()
+        );
+    }
+
+    entries.insert(
+        host_id.to_string(),
+        KnownHostEntry {
+            algorithm: algorithm.to_string(),
+            fingerprint_sha256: fingerprint_sha256.to_string(),
+            first_seen_at: Utc::now().to_rfc3339(),
+        },
+    );
+
+    let json = serde_json::to_string_pretty(&entries)?;
+    write_file_atomic(known_hosts_path, json.as_bytes())
+        .with_context(|| format!("保存 SSH known_hosts 失败: {}", known_hosts_path.display()))?;
+    Ok(())
+}
+
+struct ClientHandler {
+    host_id: String,
+    known_hosts_path: PathBuf,
+    verify_error: Arc<Mutex<Option<String>>>,
+}
 
 #[async_trait]
 impl client::Handler for ClientHandler {
@@ -17,9 +113,19 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKey,
+        server_public_key: &PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+        let algorithm = server_public_key.name();
+        let fingerprint = server_public_key.fingerprint();
+        match verify_or_trust_host_key(&self.known_hosts_path, &self.host_id, algorithm, &fingerprint) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                if let Ok(mut guard) = self.verify_error.lock() {
+                    *guard = Some(format!("{e:#}"));
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -34,12 +140,30 @@ impl ActiveTunnel {
         ssh: &SshConfig,
         remote_host: &str,
         remote_port: u16,
+        known_hosts_path: &Path,
     ) -> Result<Self> {
         let config = Arc::new(client::Config::default());
         let addr = (ssh.host.as_str(), ssh.port);
-        let mut session = client::connect(config, addr, ClientHandler)
-            .await
-            .with_context(|| format!("连接 SSH 跳板机 {}:{} 失败", ssh.host, ssh.port))?;
+        let host_id = format!("{}:{}", ssh.host.trim(), ssh.port);
+        let verify_error = Arc::new(Mutex::new(None));
+        let handler = ClientHandler {
+            host_id,
+            known_hosts_path: known_hosts_path.to_path_buf(),
+            verify_error: verify_error.clone(),
+        };
+
+        let mut session = match client::connect(config, addr, handler).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(guard) = verify_error.lock() {
+                    if let Some(msg) = guard.as_ref() {
+                        anyhow::bail!("{msg}");
+                    }
+                }
+                return Err(err)
+                    .with_context(|| format!("连接 SSH 跳板机 {}:{} 失败", ssh.host, ssh.port));
+            }
+        };
 
         let auth_ok = if ssh.auth_type == "key" {
             let key_path = ssh
@@ -122,5 +246,40 @@ impl ActiveTunnel {
             let _ = tx.send(());
         }
         self.task_handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_known_hosts_tofu_match_and_mismatch() {
+        let dir = std::env::temp_dir().join(format!("ferrodb-ssh-kh-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let kh_path = dir.join("ssh_known_hosts.json");
+        let store = SshKnownHostsStore::new(&kh_path);
+
+        // 1. First connection trusts and persists host key (TOFU)
+        store
+            .verify_or_trust("bastion.example.com:22", "ssh-ed25519", "SHA256:abc123")
+            .unwrap();
+        assert!(kh_path.exists());
+
+        // 2. Subsequent connection with matching fingerprint succeeds
+        store
+            .verify_or_trust("bastion.example.com:22", "ssh-ed25519", "SHA256:abc123")
+            .unwrap();
+
+        // 3. Mismatched fingerprint is rejected with clear warning
+        let err = store
+            .verify_or_trust("bastion.example.com:22", "ssh-ed25519", "SHA256:tampered999")
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("指纹不匹配"));
+        assert!(msg.contains("SHA256:abc123"));
+        assert!(msg.contains("SHA256:tampered999"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

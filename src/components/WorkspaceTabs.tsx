@@ -94,7 +94,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
   return (
     <div
       ref={barRef}
-      className="px-3 border-b flex items-center justify-between gap-2 shrink-0"
+      className="min-h-[38px] px-3 border-b flex items-center justify-between gap-2 shrink-0"
       style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
     >
       <div

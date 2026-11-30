@@ -93,6 +93,13 @@ pub trait SqlDatabaseDriver: Send + Sync {
     async fn list_database_tables(&self, database: &str) -> Result<Vec<TableObject>>;
     async fn get_table_schema(&self, database: Option<&str>, table_name: &str) -> Result<TableSchema>;
     async fn fetch_table_page(&self, req: &PageQueryRequest) -> Result<QueryResult>;
+    async fn fetch_table_page_cancellable(
+        &self,
+        req: &PageQueryRequest,
+        _cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        self.fetch_table_page(req).await
+    }
     async fn apply_mutations(
         &self,
         database: Option<&str>,

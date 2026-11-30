@@ -53,6 +53,7 @@ export const api = {
     sortColumn?: string | null;
     sortDir?: string | null;
     whereClause?: string | null;
+    queryId?: string;
   }) => invoke<QueryResult>('fetch_table_page', { req }),
 
   getTableSchema: (connectionId: string, database: string | undefined, tableName: string) =>

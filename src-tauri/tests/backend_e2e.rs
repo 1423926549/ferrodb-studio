@@ -349,6 +349,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             sort_column: Some("amount".into()),
             sort_dir: Some("desc".into()),
             where_clause: Some("amount >= 1000".into()),
+            query_id: None,
         })
         .await
         .unwrap();

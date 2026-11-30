@@ -45,7 +45,7 @@ export const NotificationBellButton: React.FC<NotificationBellButtonProps> = ({
       type="button"
       data-ferro-notif-trigger="true"
       onClick={onClick}
-      className="px-2 py-0.5 rounded-lg inline-flex items-center gap-1.5 text-xs transition cursor-pointer border shrink-0"
+      className="h-[28px] px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs transition cursor-pointer border shrink-0"
       style={{
         background: active
           ? 'var(--accent-soft)'
@@ -122,8 +122,6 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (item.isError) return;
-
     const scheduleDismiss = () => {
       startedAtRef.current = Date.now();
       timerRef.current = window.setTimeout(() => {
@@ -138,10 +136,10 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
         timerRef.current = null;
       }
     };
-  }, [item.id, item.isError, onDismiss]);
+  }, [item.id, onDismiss]);
 
   const handleMouseEnter = () => {
-    if (item.isError || timerRef.current === null) return;
+    if (timerRef.current === null) return;
     window.clearTimeout(timerRef.current);
     timerRef.current = null;
     const elapsed = Date.now() - startedAtRef.current;
@@ -149,7 +147,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
   };
 
   const handleMouseLeave = () => {
-    if (item.isError || timerRef.current !== null) return;
+    if (timerRef.current !== null) return;
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
       onDismiss(item.id);
@@ -314,7 +312,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       {historyOpen && (
         <div
           ref={drawerRef}
-          className="fixed bottom-14 right-5 z-[120] w-[min(480px,calc(100vw-2rem))] max-h-[min(520px,calc(100vh-140px))] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
+          className="fixed bottom-[66px] right-5 z-[120] w-[min(480px,calc(100vw-2rem))] max-h-[min(520px,calc(100vh-140px))] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
           style={{
             background: 'var(--surface-elevated)',
             borderColor: 'var(--border-strong)',

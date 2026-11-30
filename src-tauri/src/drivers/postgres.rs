@@ -523,6 +523,14 @@ impl SqlDatabaseDriver for PostgresDriver {
     }
 
     async fn fetch_table_page(&self, req: &PageQueryRequest) -> Result<QueryResult> {
+        self.fetch_table_page_cancellable(req, None).await
+    }
+
+    async fn fetch_table_page_cancellable(
+        &self,
+        req: &PageQueryRequest,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
         self.ensure_target_db(req.database.as_deref())?;
         let start = Instant::now();
         let schema = self
@@ -534,6 +542,20 @@ impl SqlDatabaseDriver for PostgresDriver {
             .filter(|c| c.is_primary_key)
             .map(|c| c.name.clone())
             .collect();
+
+        let mut conn = self.pool.acquire().await?;
+        if let Some(ctx) = &cancel {
+            if let Ok(pid) = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await
+            {
+                let mut guard = ctx.server_handle.lock().await;
+                *guard = Some(ServerCancelHandle::Postgres {
+                    pool: self.pool.clone(),
+                    backend_pid: pid,
+                });
+            }
+        }
 
         let qtable = self.qualify_table(&req.table_name);
         let where_sql = req
@@ -555,7 +577,7 @@ impl SqlDatabaseDriver for PostgresDriver {
             )
             .bind(schema_name)
             .bind(tbl_only)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .ok()
             .flatten()
@@ -570,7 +592,16 @@ impl SqlDatabaseDriver for PostgresDriver {
             Some(n) => n,
             None => {
                 let count_sql = format!("SELECT COUNT(*) FROM {qtable}{where_sql}");
-                sqlx::query_scalar(&count_sql).fetch_one(&self.pool).await?
+                let fut = sqlx::query_scalar(&count_sql).fetch_one(&mut *conn);
+                if let Some(ctx) = &cancel {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.wait_cancelled() => anyhow::bail!("查询已取消"),
+                        res = fut => res?,
+                    }
+                } else {
+                    fut.await?
+                }
             }
         };
 
@@ -589,7 +620,16 @@ impl SqlDatabaseDriver for PostgresDriver {
         let page_size = req.page_size.clamp(1, 1000);
         let offset = (page - 1) * page_size;
         let query_sql = format!("SELECT * FROM {qtable}{where_sql}{order_sql} LIMIT {page_size} OFFSET {offset}");
-        let rows = sqlx::query(&query_sql).fetch_all(&self.pool).await?;
+        let rows_fut = sqlx::query(&query_sql).fetch_all(&mut *conn);
+        let rows = if let Some(ctx) = &cancel {
+            tokio::select! {
+                biased;
+                _ = ctx.wait_cancelled() => anyhow::bail!("查询已取消"),
+                res = rows_fut => res?,
+            }
+        } else {
+            rows_fut.await?
+        };
         let elapsed = start.elapsed().as_millis() as u64;
 
         let mut res = pg_rows_to_result(rows, &pk_set, elapsed, Some(total.max(0) as u64), Vec::new());

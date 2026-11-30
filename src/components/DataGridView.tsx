@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
@@ -6,18 +7,28 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Download,
-  Filter,
+  Columns3,
+  Maximize2,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
+  Square,
   Trash2,
-  Upload,
   Wrench,
 } from 'lucide-react';
 import { api, formatSqlLiteralFrontend } from '../api/tauri';
+import { CellDetailModal } from './CellDetailModal';
 import { FerroSelect } from './FerroSelect';
+import { WhereFilterInput } from './WhereFilterInput';
 import { useColumnResize } from '../utils/useColumnResize';
+import type { WhereColumnMeta } from '../utils/whereCompletion';
+import {
+  clearWhereHistory,
+  getWhereHistory,
+  pushWhereHistory,
+  removeWhereHistoryItem,
+} from '../utils/whereHistory';
 import type {
   CapsuleMetrics,
   CellValue,
@@ -34,8 +45,6 @@ interface DataGridViewProps {
   tableName: string;
   onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
   onOpenDesigner: () => void;
-  onOpenImport: () => void;
-  onOpenExport: (sql?: string) => void;
   onRequestProdConfirm: (sqlPreview: string, onConfirm: () => Promise<void>) => void;
   onShowSqlPreview: (sqlPreview: string, onConfirm: () => Promise<void>) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -47,6 +56,14 @@ interface EditingCell {
   colName: string;
   draft: string;
   isNull: boolean;
+}
+
+interface CellDetailState {
+  rowIdx: number;
+  colName: string;
+  dataType?: string;
+  comment?: string | null;
+  value: CellValue;
 }
 
 function displayCell(val: CellValue): string {
@@ -62,19 +79,20 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   tableName,
   onMetricsChange,
   onOpenDesigner,
-  onOpenImport,
-  onOpenExport,
   onRequestProdConfirm,
   onShowSqlPreview,
   onNotify,
   footerExtra,
 }) => {
+  const tableKey = `${conn.id}:${database ?? ''}:${tableName}`;
+
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [whereInput, setWhereInput] = useState('');
   const [appliedWhere, setAppliedWhere] = useState('');
+  const [whereHistory, setWhereHistory] = useState<string[]>(() => getWhereHistory(tableKey));
 
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -85,10 +103,36 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
   const [editing, setEditing] = useState<EditingCell | null>(null);
+
+  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
+  const [colPickerOpen, setColPickerOpen] = useState(false);
+  const [colPickerCoords, setColPickerCoords] = useState<{ top: number; left: number } | null>(
+    null,
+  );
+  const [colSearch, setColSearch] = useState('');
+  const [highlightedCol, setHighlightedCol] = useState<string | null>(null);
+
+  const [cellDetail, setCellDetail] = useState<CellDetailState | null>(null);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const colPickerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const colPickerMenuRef = useRef<HTMLDivElement | null>(null);
+
   const editCancelledRef = useRef(false);
   const tabNavigatingRef = useRef(false);
   const lastInsertedRowRef = useRef<HTMLTableRowElement | null>(null);
   const [insertedScrollTick, setInsertedScrollTick] = useState(0);
+  const activeQueryIdRef = useRef<string | null>(null);
+  const loadTokenRef = useRef(0);
+
+  useEffect(() => {
+    setWhereHistory(getWhereHistory(tableKey));
+    setHiddenCols(new Set());
+    setColPickerOpen(false);
+    setColSearch('');
+    setHighlightedCol(null);
+    setCellDetail(null);
+  }, [tableKey]);
 
   const loadSchema = useCallback(async () => {
     try {
@@ -104,7 +148,14 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   }, [loadSchema]);
 
   const loadData = useCallback(async () => {
+    const token = ++loadTokenRef.current;
+    const queryId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `page-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    activeQueryIdRef.current = queryId;
     setLoading(true);
+
     try {
       const pageRes = await api.fetchTablePage({
         connectionId: conn.id,
@@ -115,7 +166,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         sortColumn: sortCol,
         sortDir,
         whereClause: appliedWhere || null,
+        queryId,
       });
+      if (loadTokenRef.current !== token) return;
       setResult(pageRes);
       setDirtyCells({});
       setInsertedRows([]);
@@ -123,15 +176,34 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       setSelectedRows(new Set());
       setEditing(null);
     } catch (err) {
+      if (loadTokenRef.current !== token) return;
       onNotify(`加载表 ${tableName} 失败: ${String(err)}`, true);
     } finally {
-      setLoading(false);
+      if (activeQueryIdRef.current === queryId) {
+        activeQueryIdRef.current = null;
+      }
+      if (loadTokenRef.current === token) {
+        setLoading(false);
+      }
     }
   }, [conn.id, database, tableName, page, pageSize, sortCol, sortDir, appliedWhere, onNotify]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
+
+  const handleCancelLoad = useCallback(async () => {
+    const qid = activeQueryIdRef.current;
+    if (!qid) return;
+    try {
+      const res = await api.cancelQuery(qid);
+      if (res.found) {
+        onNotify(res.message);
+      }
+    } catch (err) {
+      onNotify(`取消查询失败: ${String(err)}`, true);
+    }
+  }, [onNotify]);
 
   const colCommentMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -142,6 +214,35 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     }
     return map;
   }, [schema]);
+
+  const filterColumns = useMemo<WhereColumnMeta[]>(() => {
+    if (schema?.columns && schema.columns.length > 0) {
+      return schema.columns.map((c) => ({
+        name: c.name,
+        dataType: c.dataType,
+        isPrimaryKey: c.isPrimaryKey,
+        comment: c.comment,
+      }));
+    }
+    return (result?.columns ?? []).map((c) => ({
+      name: c.name,
+      dataType: c.dataType,
+      isPrimaryKey: c.isPrimaryKey,
+    }));
+  }, [schema, result]);
+
+  const applyFilter = useCallback(
+    (overrideWhere?: string) => {
+      const next = overrideWhere !== undefined ? overrideWhere : whereInput;
+      const trimmed = next.trim();
+      if (trimmed) {
+        setWhereHistory(pushWhereHistory(tableKey, trimmed));
+      }
+      setPage(1);
+      setAppliedWhere(next);
+    },
+    [whereInput, tableKey],
+  );
 
   const pkColumns = useMemo(() => {
     if (schema) {
@@ -380,9 +481,130 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     });
   };
 
+  const openDetailModal = (
+    rowIdx: number,
+    colName: string,
+    dataType: string | undefined,
+    value: CellValue,
+  ) => {
+    setCellDetail({
+      rowIdx,
+      colName,
+      dataType,
+      comment: colCommentMap.get(colName) ?? null,
+      value,
+    });
+  };
+
+  const totalCount = result?.totalCount ?? 0;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const cols = result?.columns ?? [];
+  const baseRows = result?.rows ?? [];
+
+  const visibleCols = useMemo(() => {
+    const mapped = cols.map((col, origIdx) => ({ col, origIdx }));
+    if (hiddenCols.size === 0) return mapped;
+    const filtered = mapped.filter(({ col }) => !hiddenCols.has(col.name));
+    return filtered.length > 0 ? filtered : mapped;
+  }, [cols, hiddenCols]);
+
+  const dataColKeys = useMemo(() => visibleCols.map(({ col }) => col.name), [visibleCols]);
+  const {
+    tableRef: dataTableRef,
+    colWidths: dataColWidths,
+    totalTableWidth: dataTotalWidth,
+    justResizedRef: dataJustResizedRef,
+    startColResize: startDataColResize,
+    resetColWidths: resetDataColWidths,
+  } = useColumnResize(
+    dataColKeys,
+    [42, 48],
+    `${conn.id}:${database ?? ''}:${tableName}`,
+  );
+
+  // Column picker positioning & outside-click close
+  useLayoutEffect(() => {
+    if (!colPickerOpen || !colPickerBtnRef.current) return;
+    const rect = colPickerBtnRef.current.getBoundingClientRect();
+    const width = 310;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    setColPickerCoords({ top: rect.bottom + 6, left });
+  }, [colPickerOpen]);
+
+  useEffect(() => {
+    if (!colPickerOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        colPickerBtnRef.current?.contains(target) ||
+        colPickerMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setColPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColPickerOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [colPickerOpen]);
+
+  useEffect(() => {
+    if (!highlightedCol) return;
+    const timer = window.setTimeout(() => setHighlightedCol(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedCol]);
+
+  const jumpToColumn = (colName: string) => {
+    setHiddenCols((prev) => {
+      if (!prev.has(colName)) return prev;
+      const next = new Set(prev);
+      next.delete(colName);
+      return next;
+    });
+    setColPickerOpen(false);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const escaped =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(colName)
+            : colName.replace(/"/g, '\\"');
+        const th = dataTableRef.current?.querySelector<HTMLElement>(
+          `th[data-col-key="${escaped}"]`,
+        );
+        th?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        setHighlightedCol(colName);
+      });
+    });
+  };
+
+  const toggleColumnVisibility = (colName: string) => {
+    setHiddenCols((prev) => {
+      const next = new Set(prev);
+      if (next.has(colName)) {
+        next.delete(colName);
+      } else {
+        const remaining = cols.filter((c) => c.name !== colName && !next.has(c.name)).length;
+        if (remaining === 0) {
+          onNotify('至少需要保留 1 列可见', true);
+          return prev;
+        }
+        next.add(colName);
+      }
+      return next;
+    });
+  };
+
   const renderCellEditor = (
     rowIdx: number,
     colName: string,
+    dataType: string | undefined,
     allowNullBtn: boolean,
     isLastCol = false,
   ) => {
@@ -391,7 +613,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       <div
         className="cell-editor-overlay"
         style={{
-          minWidth: 'max(calc(100% + 2px), 150px)',
+          minWidth: 'max(calc(100% + 2px), 170px)',
           ...(isLastCol ? { left: 'auto', right: '-1px' } : {}),
         }}
       >
@@ -413,18 +635,17 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               e.preventDefault();
               tabNavigatingRef.current = true;
               commitInlineEdit(rowIdx, colName, editing.draft, editing.isNull);
-              const colList = result?.columns ?? [];
-              const curIdx = colList.findIndex((c) => c.name === colName);
+              const curIdx = visibleCols.findIndex(({ col }) => col.name === colName);
               const nextIdx = e.shiftKey ? curIdx - 1 : curIdx + 1;
-              if (nextIdx >= 0 && nextIdx < colList.length) {
-                const nextCol = colList[nextIdx];
+              if (nextIdx >= 0 && nextIdx < visibleCols.length) {
+                const { col: nextCol, origIdx: nextOrigIdx } = visibleCols[nextIdx];
                 const baseLen = result?.rows.length ?? 0;
                 let nextVal: CellValue;
                 if (rowIdx < baseLen) {
                   const k = `${rowIdx}:${nextCol.name}`;
                   nextVal = Object.prototype.hasOwnProperty.call(dirtyCells, k)
                     ? dirtyCells[k]
-                    : (result?.rows[rowIdx]?.[nextIdx] ?? null);
+                    : (result?.rows[rowIdx]?.[nextOrigIdx] ?? null);
                 } else {
                   nextVal = insertedRows[rowIdx - baseLen]?.[nextCol.name] ?? null;
                 }
@@ -456,149 +677,206 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             NULL
           </button>
         )}
+        <button
+          type="button"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            const valToEdit: CellValue = editing.isNull ? null : editing.draft;
+            editCancelledRef.current = true;
+            setEditing(null);
+            openDetailModal(rowIdx, colName, dataType, valToEdit);
+          }}
+          className="p-1 rounded border cursor-pointer shrink-0 hover:opacity-85"
+          style={{ borderColor: 'var(--border-color)', background: 'var(--surface-hover)' }}
+          title="展开大窗查看/编辑"
+        >
+          <Maximize2 size={11} />
+        </button>
       </div>
     );
   };
 
-  const totalCount = result?.totalCount ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const cols = result?.columns ?? [];
-  const baseRows = result?.rows ?? [];
+  const filteredPickerCols = useMemo(() => {
+    const q = colSearch.trim().toLowerCase();
+    if (!q) return cols;
+    return cols.filter((c) => {
+      const comment = (colCommentMap.get(c.name) ?? '').toLowerCase();
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.dataType.toLowerCase().includes(q) ||
+        comment.includes(q)
+      );
+    });
+  }, [cols, colSearch, colCommentMap]);
 
-  const dataColKeys = useMemo(() => cols.map((c) => c.name), [cols]);
-  const {
-    tableRef: dataTableRef,
-    colWidths: dataColWidths,
-    totalTableWidth: dataTotalWidth,
-    justResizedRef: dataJustResizedRef,
-    startColResize: startDataColResize,
-    resetColWidths: resetDataColWidths,
-  } = useColumnResize(
-    dataColKeys,
-    [42, 48],
-    `${conn.id}:${database ?? ''}:${tableName}`,
-  );
+  const portalTarget =
+    (rootRef.current?.closest('.ferro-shell') as HTMLElement | null) ?? document.body;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col">
+    <div ref={rootRef} className="flex-1 min-h-0 flex flex-col">
       {/* Toolbar */}
       <div
-        className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
+        className="min-h-[48px] px-4 py-2 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              setPage(1);
-              setAppliedWhere(whereInput);
+              applyFilter();
             }}
-            className="flex items-center gap-1.5"
+            className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[340px]"
           >
-            <div className="relative">
-              <input
-                type="text"
-                value={whereInput}
-                onChange={(e) => setWhereInput(e.target.value)}
-                placeholder="WHERE 条件过滤 (回车执行)..."
-                className="input-ferro w-44 xl:w-56 pl-8 font-mono"
-              />
-              <Filter
-                size={13}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                style={{ color: 'var(--text-muted)' }}
-              />
-            </div>
-            <button type="submit" className="btn-ferro">
+            <WhereFilterInput
+              value={whereInput}
+              appliedWhere={appliedWhere}
+              onChange={setWhereInput}
+              onSubmit={applyFilter}
+              columns={filterColumns}
+              driver={conn.driver}
+              className="flex-1 min-w-[160px] max-w-[270px]"
+              history={whereHistory}
+              onSelectHistory={(clause) => applyFilter(clause)}
+              onDeleteHistory={(clause) =>
+                setWhereHistory(removeWhereHistoryItem(tableKey, clause))
+              }
+              onClearHistory={() => setWhereHistory(clearWhereHistory(tableKey))}
+            />
+            <button type="submit" className="btn-ferro shrink-0">
               筛选
             </button>
           </form>
 
-          <button type="button" onClick={handleAddRow} className="btn-ferro">
+          {loading ? (
+            <button
+              type="button"
+              onClick={() => void handleCancelLoad()}
+              className="btn-ferro shrink-0"
+              style={{
+                color: 'var(--danger)',
+                borderColor: 'var(--danger)',
+                background: 'var(--danger-soft)',
+              }}
+              title="取消当前慢查询"
+            >
+              <Square size={11} />
+              <span>取消</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                void loadSchema();
+                void loadData();
+              }}
+              className="btn-ferro shrink-0"
+              title="刷新数据与表结构"
+            >
+              <RefreshCw size={13} />
+              <span>刷新</span>
+            </button>
+          )}
+
+          {cols.length > 0 && (
+            <button
+              ref={colPickerBtnRef}
+              type="button"
+              onClick={() => {
+                setColSearch('');
+                setColPickerOpen((prev) => !prev);
+              }}
+              className="btn-ferro shrink-0"
+              style={
+                hiddenCols.size > 0 || colPickerOpen
+                  ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
+                  : undefined
+              }
+              title="快速定位列或切换列显示"
+            >
+              <Columns3 size={13} />
+              <span>列</span>
+              {hiddenCols.size > 0 && (
+                <span
+                  className="px-1.5 py-0.5 rounded-full text-[11px] font-mono leading-none"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  {visibleCols.length}/{cols.length}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {selectedRows.size > 0 && (
+            <button
+              type="button"
+              onClick={handleDeleteSelected}
+              className="btn-ferro shrink-0"
+              style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+              title={`标记删除选中的 ${selectedRows.size} 行`}
+            >
+              <Trash2 size={13} />
+              <span>删除 ({selectedRows.size})</span>
+            </button>
+          )}
+
+          {pendingCount > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={handleDiscardAll}
+                className="btn-ferro shrink-0"
+                title={`撤销全部 ${pendingCount} 处未提交变更`}
+              >
+                <RotateCcw size={13} />
+                <span>撤销</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRequestCommit}
+                className="btn-ferro btn-ferro-accent shrink-0"
+                title={`预览 SQL 并提交 ${pendingCount} 处变更`}
+              >
+                <Check size={13} />
+                <span>提交变更</span>
+                <span
+                  className="px-1.5 py-0.5 rounded-full text-[11px] font-mono leading-none"
+                  style={{ background: 'color-mix(in srgb, currentColor 18%, transparent)' }}
+                >
+                  {pendingCount}
+                </span>
+              </button>
+            </>
+          )}
+
+          <button type="button" onClick={handleAddRow} className="btn-ferro shrink-0">
             <Plus size={13} />
             <span>新增行</span>
           </button>
 
           <button
             type="button"
-            disabled={selectedRows.size === 0}
-            onClick={handleDeleteSelected}
-            className="btn-ferro disabled:opacity-40 disabled:cursor-not-allowed"
-            style={
-              selectedRows.size > 0
-                ? { color: 'var(--danger)', borderColor: 'var(--danger)' }
-                : undefined
-            }
-            title={selectedRows.size > 0 ? `标记删除选中的 ${selectedRows.size} 行` : '请先勾选要删除的行'}
+            onClick={onOpenDesigner}
+            className="btn-ferro shrink-0"
+            title="设计表结构"
           >
-            <Trash2 size={13} />
-            <span>{selectedRows.size > 0 ? `删除 (${selectedRows.size})` : '删除'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              void loadSchema();
-              void loadData();
-            }}
-            className="btn-ferro"
-          >
-            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
-            <span>刷新</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            disabled={pendingCount === 0}
-            onClick={handleDiscardAll}
-            className="btn-ferro disabled:opacity-40 disabled:cursor-not-allowed"
-            title={pendingCount > 0 ? `撤销全部 ${pendingCount} 处未提交变更` : '暂无待撤销变更'}
-          >
-            <RotateCcw size={13} />
-            <span>撤销</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={pendingCount === 0}
-            onClick={handleRequestCommit}
-            className={
-              pendingCount > 0
-                ? 'btn-ferro btn-ferro-accent'
-                : 'btn-ferro disabled:opacity-40 disabled:cursor-not-allowed'
-            }
-            title={pendingCount > 0 ? `预览 SQL 并提交 ${pendingCount} 处变更` : '暂无待提交变更'}
-          >
-            <Check size={13} />
-            <span>提交变更</span>
-            {pendingCount > 0 && (
-              <span
-                className="px-1.5 py-0.5 rounded-full text-[11px] font-mono leading-none"
-                style={{ background: 'color-mix(in srgb, currentColor 18%, transparent)' }}
-              >
-                {pendingCount}
-              </span>
-            )}
-          </button>
-
-          <span className="w-px h-5 mx-0.5" style={{ background: 'var(--border-color)' }} />
-
-          <button type="button" onClick={onOpenDesigner} className="btn-ferro">
             <Wrench size={13} />
-            <span>设计表结构</span>
-          </button>
-          <button type="button" onClick={onOpenImport} className="btn-ferro">
-            <Upload size={13} />
-            <span>导入</span>
-          </button>
-          <button type="button" onClick={() => onOpenExport()} className="btn-ferro">
-            <Download size={13} />
-            <span>导出</span>
+            <span>表结构</span>
           </button>
         </div>
       </div>
+
+      {/* Loading Progress Bar */}
+      {loading && (
+        <div
+          className="h-[2px] w-full overflow-hidden shrink-0"
+          style={{ background: 'var(--border-color)' }}
+        >
+          <div className="ferro-loading-bar h-full" />
+        </div>
+      )}
 
       {/* Grid */}
       <div className="flex-1 overflow-auto nice-scroll">
@@ -611,7 +889,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <colgroup>
               <col style={{ width: 42 }} />
               <col style={{ width: 48 }} />
-              {cols.map((col) => (
+              {visibleCols.map(({ col }) => (
                 <col key={col.name} style={{ width: `${dataColWidths[col.name] ?? 150}px` }} />
               ))}
             </colgroup>
@@ -638,8 +916,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                 />
               </th>
               <th style={{ width: 48, textAlign: 'center' }}>#</th>
-              {cols.map((col) => {
+              {visibleCols.map(({ col }) => {
                 const colComment = colCommentMap.get(col.name);
+                const isFlash = highlightedCol === col.name;
                 return (
                   <th
                     key={col.name}
@@ -653,7 +932,12 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         ? `${col.name} (${col.dataType}) — ${colComment}`
                         : `${col.name} (${col.dataType})`
                     }
-                    className="cursor-pointer hover:opacity-85"
+                    className="cursor-pointer hover:opacity-85 transition-colors"
+                    style={
+                      isFlash
+                        ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+                        : undefined
+                    }
                   >
                     <div className="flex items-center gap-1.5 pr-2 overflow-hidden">
                       {col.isPrimaryKey && (
@@ -717,10 +1001,10 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                     {(page - 1) * pageSize + rIdx + 1}
                   </td>
 
-                  {cols.map((col, cIdx) => {
+                  {visibleCols.map(({ col, origIdx }, visIdx) => {
                     const key = `${rIdx}:${col.name}`;
                     const hasDirty = Object.prototype.hasOwnProperty.call(dirtyCells, key);
-                    const cellVal = hasDirty ? dirtyCells[key] : row[cIdx];
+                    const cellVal = hasDirty ? dirtyCells[key] : row[origIdx];
                     const isEditing =
                       editing?.rowIdx === rIdx && editing?.colName === col.name;
 
@@ -740,7 +1024,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         <span className={isEditing ? 'invisible' : undefined}>
                           {displayCell(cellVal)}
                         </span>
-                        {renderCellEditor(rIdx, col.name, true, cIdx === cols.length - 1)}
+                        {renderCellEditor(
+                          rIdx,
+                          col.name,
+                          col.dataType,
+                          true,
+                          visIdx === visibleCols.length - 1,
+                        )}
                       </td>
                     );
                   })}
@@ -777,7 +1067,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                   >
                     +
                   </td>
-                  {cols.map((col, cIdx) => {
+                  {visibleCols.map(({ col }, visIdx) => {
                     const val = insRow[col.name] ?? null;
                     const isEditing =
                       editing?.rowIdx === rIdx && editing?.colName === col.name;
@@ -790,7 +1080,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         <span className={isEditing ? 'invisible' : undefined}>
                           {displayCell(val)}
                         </span>
-                        {renderCellEditor(rIdx, col.name, true, cIdx === cols.length - 1)}
+                        {renderCellEditor(
+                          rIdx,
+                          col.name,
+                          col.dataType,
+                          true,
+                          visIdx === visibleCols.length - 1,
+                        )}
                       </td>
                     );
                   })}
@@ -801,7 +1097,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             {!loading && baseRows.length === 0 && insertedRows.length === 0 && (
               <tr>
                 <td
-                  colSpan={Math.max(3, cols.length + 2)}
+                  colSpan={Math.max(3, visibleCols.length + 2)}
                   className="text-center py-10"
                   style={{ color: 'var(--text-muted)' }}
                 >
@@ -814,25 +1110,29 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       </div>
 
       {/* Unified Footer Status & Pagination Bar */}
-      <div
-        className="px-4 py-2 border-t flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
-        style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
-      >
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <span className="flex items-center gap-1.5 font-semibold">
-            <span className="led-dot led-ok" />
-            <span className="mono-num">共 {totalCount} 条</span>
-          </span>
+      <footer className="execution-capsule-bar">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {loading ? (
+            <span className="flex items-center gap-1.5 font-semibold shrink-0" style={{ color: 'var(--warning)' }}>
+              <span className="led-dot led-warn animate-pulse" />
+              <span>查询中…</span>
+            </span>
+          ) : (
+            <span className="flex items-center gap-1.5 font-semibold shrink-0">
+              <span className="led-dot led-ok" />
+              <span className="mono-num">共 {totalCount} 条</span>
+            </span>
+          )}
 
           <span style={{ color: 'var(--border-strong)' }}>|</span>
 
-          <span className="mono-num font-semibold" style={{ color: 'var(--success)' }}>
+          <span className="mono-num font-semibold shrink-0" style={{ color: 'var(--success)' }}>
             {result?.executionMs ?? 0}ms
           </span>
 
           <span style={{ color: 'var(--border-strong)' }}>|</span>
 
-          <span style={{ color: 'var(--text-muted)' }}>每页行数:</span>
+          <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>每页行数:</span>
           <FerroSelect
             value={String(pageSize)}
             options={[50, 100, 200, 500].map((n) => ({
@@ -845,16 +1145,16 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             }}
             compact
             mono
-            className="w-[74px]"
+            className="w-[74px] h-[28px] py-0"
           />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {pendingCount > 0 && (
             <button
               type="button"
               onClick={handleRequestCommit}
-              className="px-2.5 py-1 rounded-full text-xs font-semibold cursor-pointer inline-flex items-center gap-1 mr-1"
+              className="h-[28px] px-2.5 rounded-full text-xs font-semibold cursor-pointer inline-flex items-center gap-1 mr-1"
               style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
             >
               <span>待提交 {pendingCount} 处</span>
@@ -865,7 +1165,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             type="button"
             disabled={page <= 1}
             onClick={() => setPage((p) => Math.max(1, p - 1))}
-            className="btn-ferro disabled:opacity-40"
+            className="btn-ferro h-[28px] py-0 px-2.5 disabled:opacity-40"
           >
             <ChevronLeft size={14} />
             <span>上一页</span>
@@ -877,7 +1177,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             type="button"
             disabled={page >= totalPages}
             onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            className="btn-ferro disabled:opacity-40"
+            className="btn-ferro h-[28px] py-0 px-2.5 disabled:opacity-40"
           >
             <span>下一页</span>
             <ChevronRight size={14} />
@@ -889,7 +1189,124 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             </>
           )}
         </div>
-      </div>
+      </footer>
+
+      {/* Column Locator & Visibility Picker Portal */}
+      {colPickerOpen &&
+        colPickerCoords &&
+        createPortal(
+          <div
+            ref={colPickerMenuRef}
+            style={{
+              position: 'fixed',
+              zIndex: 9999,
+              top: colPickerCoords.top,
+              left: colPickerCoords.left,
+              width: 310,
+              borderRadius: '12px',
+              background: 'var(--surface-elevated)',
+              border: '1px solid var(--border-strong)',
+              boxShadow: 'var(--island-shadow)',
+              backdropFilter: 'blur(14px)',
+              WebkitBackdropFilter: 'blur(14px)',
+              overflow: 'hidden',
+            }}
+          >
+            <div className="p-2 border-b" style={{ borderColor: 'var(--border-color)' }}>
+              <div className="relative">
+                <input
+                  autoFocus
+                  type="text"
+                  value={colSearch}
+                  onChange={(e) => setColSearch(e.target.value)}
+                  placeholder="搜索字段名 / 类型 / 注释定位..."
+                  className="input-ferro w-full pl-7 font-mono"
+                />
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--text-muted)' }}
+                />
+              </div>
+            </div>
+
+            <div className="nice-scroll p-1" style={{ maxHeight: 280, overflowY: 'auto' }}>
+              {filteredPickerCols.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                  未找到匹配字段
+                </div>
+              ) : (
+                filteredPickerCols.map((col) => {
+                  const visible = !hiddenCols.has(col.name);
+                  const comment = colCommentMap.get(col.name);
+                  return (
+                    <div
+                      key={col.name}
+                      className="w-full rounded-[7px] px-2 py-1.5 flex items-center gap-2 text-xs hover:bg-[var(--surface-hover)]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={visible}
+                        onChange={() => toggleColumnVisibility(col.name)}
+                        title={visible ? '隐藏此列' : '显示此列'}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => jumpToColumn(col.name)}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer"
+                        title={comment ? `${col.name} (${col.dataType}) — ${comment}` : `${col.name} (${col.dataType})`}
+                      >
+                        <span className="truncate font-mono" style={{ color: 'var(--text-primary)' }}>
+                          {col.name}
+                        </span>
+                        <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {col.dataType}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div
+              className="px-2.5 py-1.5 border-t flex items-center justify-between text-[11px]"
+              style={{
+                borderColor: 'var(--border-color)',
+                background: 'var(--island-bg)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>点击列名横向定位</span>
+              <button
+                type="button"
+                disabled={hiddenCols.size === 0}
+                onClick={() => setHiddenCols(new Set())}
+                className="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                style={{ color: 'var(--accent)' }}
+              >
+                全部显示
+              </button>
+            </div>
+          </div>,
+          portalTarget,
+        )}
+
+      {/* Long Text / JSON Cell Detail Modal */}
+      <CellDetailModal
+        open={cellDetail !== null}
+        columnName={cellDetail?.colName ?? ''}
+        dataType={cellDetail?.dataType}
+        comment={cellDetail?.comment}
+        initialValue={cellDetail?.value ?? null}
+        onClose={() => setCellDetail(null)}
+        onApply={(val, asNull) => {
+          if (!cellDetail) return;
+          commitInlineEdit(cellDetail.rowIdx, cellDetail.colName, val, asNull);
+          setCellDetail(null);
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

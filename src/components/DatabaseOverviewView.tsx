@@ -124,7 +124,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
     <div className="flex-1 min-h-0 flex flex-col">
       {/* Toolbar */}
       <div
-        className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+        className="min-h-[48px] px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
         <div className="flex items-center gap-2 flex-wrap">

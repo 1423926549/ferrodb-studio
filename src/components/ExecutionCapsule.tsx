@@ -37,7 +37,7 @@ export const ExecutionCapsule: React.FC<ExecutionCapsuleProps> = ({ metrics, rig
             <button
               type="button"
               onClick={metrics.onPreviewPending}
-              className="px-2.5 py-0.5 rounded-full text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+              className="h-[28px] px-2.5 rounded-full text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
               style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
             >
               <span>待提交 {metrics.pendingCount} 处</span>
