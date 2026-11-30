@@ -176,6 +176,9 @@ export const api = {
     taskId?: string;
   }) => invoke<ImportResult>('import_data', { req }),
   cancelTransfer: (taskId: string) => invoke<boolean>('cancel_transfer', { taskId }),
+  readTextFile: (path: string) => invoke<string>('read_text_file', { path }),
+  writeTextFile: (path: string, content: string) =>
+    invoke<void>('write_text_file', { path, content }),
 
   pickOpenFile: async (title: string, filters?: { name: string; extensions: string[] }[]) => {
     const selected = await open({

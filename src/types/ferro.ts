@@ -248,6 +248,9 @@ export interface WorkspaceTab {
   tableName?: string;
   isNewTable?: boolean;
   initialSql?: string;
+  scriptId?: string;
+  scriptName?: string;
+  isDirty?: boolean;
   overviewKindFilter?: 'all' | 'table' | 'view';
 }
 

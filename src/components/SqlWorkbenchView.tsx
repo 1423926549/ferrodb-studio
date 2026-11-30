@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   autocompletion,
   closeBrackets,
@@ -16,23 +17,52 @@ import {
   keymap,
   lineNumbers,
   placeholder,
+  tooltips,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
-import { Database, Download, Play, Sparkles, Trash2 } from 'lucide-react';
+import {
+  BookmarkPlus,
+  Check,
+  CheckSquare,
+  Copy,
+  Database,
+  Maximize2,
+  Play,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { api } from '../api/tauri';
+import { CellDetailModal } from './CellDetailModal';
 import { DriverBadge } from './DriverBadge';
 import { FerroSelect } from './FerroSelect';
+import { WhereFilterInput } from './WhereFilterInput';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { filterResultRowsByWhere } from '../utils/resultWhereFilter';
+import { saveSqlScript, type SavedSqlScript } from '../utils/savedSqlScripts';
+import {
+  formatRowsAsInsertSql,
+  formatRowsAsJson,
+  formatRowsAsMarkdown,
+  formatRowsAsTsv,
+  formatSql,
+  inferTableNameFromSql,
+} from '../utils/sqlFormatter';
 import { useColumnResize } from '../utils/useColumnResize';
+import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
   createContextualSqlCompletionSource,
   extractAllDocumentTableRefs,
   resolveSchemaTableKey,
+  type SqlCompletionData,
+  type SqlTableSummary,
   type TableColumnInfo,
 } from '../utils/sqlCompletion';
 import type {
   CapsuleMetrics,
+  CellValue,
   ConnectionConfig,
-  ExportResultSnapshot,
   ObjectTree,
   QueryHistoryEntry,
   QueryResult,
@@ -47,13 +77,20 @@ interface SqlWorkbenchViewProps {
   connectingId: string | null;
   database?: string;
   initialSql?: string;
+  scriptId?: string;
+  scriptName?: string;
   objectTree?: ObjectTree;
   polarity: ThemePolarity;
   onChangeTarget: (tabId: string, nextConnId: string, nextDatabase?: string) => void;
   onConnectConn: (conn: ConnectionConfig) => void;
   onSqlChange?: (tabId: string, sql: string) => void;
+  onSavedScript?: (
+    tabId: string,
+    script: SavedSqlScript,
+    allScripts: SavedSqlScript[],
+  ) => void;
+  onDirtyChange?: (tabId: string, dirty: boolean) => void;
   onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
-  onOpenExportResult: (snapshot: ExportResultSnapshot) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -81,25 +118,30 @@ function makeEditorTheme(polarity: ThemePolarity) {
   return EditorView.theme(
     {
       '&': {
-        height: '100%',
-        fontSize: '13px',
+        fontSize: '13.5px',
         fontFamily: 'var(--font-mono)',
         backgroundColor: 'transparent',
         color: 'var(--text-primary)',
       },
+      '&.cm-editor': {
+        height: '100%',
+      },
       '.cm-scroller': {
         overflow: 'auto',
-        lineHeight: '1.6',
+        lineHeight: '1.65',
+        fontFamily: 'var(--font-mono)',
       },
       '.cm-content': {
         padding: '10px 0',
         caretColor: 'var(--accent)',
+        fontFamily: 'var(--font-mono)',
       },
       '.cm-gutters': {
         backgroundColor: 'var(--island-bg)',
         color: 'var(--text-muted)',
         borderRight: '1px solid var(--border-color)',
         minWidth: '42px',
+        fontFamily: 'var(--font-mono)',
       },
       '.cm-activeLine': {
         backgroundColor:
@@ -120,6 +162,8 @@ function makeEditorTheme(polarity: ThemePolarity) {
       '.cm-tooltip': {
         border: 'none',
         backgroundColor: 'transparent',
+        zIndex: '100',
+        pointerEvents: 'auto',
       },
       '.cm-tooltip.cm-tooltip-autocomplete': {
         backgroundColor: 'var(--surface-elevated)',
@@ -197,12 +241,20 @@ function makeEditorTheme(polarity: ThemePolarity) {
       '.cm-completionIcon-keyword::after': {
         content: '"KW"',
       },
-      '.cm-completionIcon-type, .cm-completionIcon-class': {
+      '.cm-completionIcon-class': {
         backgroundColor: 'var(--success-soft)',
         color: 'var(--success)',
       },
-      '.cm-completionIcon-type::after, .cm-completionIcon-class::after': {
+      '.cm-completionIcon-class::after': {
         content: '"TBL"',
+      },
+      '.cm-completionIcon-type': {
+        backgroundColor: 'var(--surface-active)',
+        color: 'var(--text-secondary)',
+      },
+      '.cm-completionIcon-type::after': {
+        content: '"TYPE"',
+        fontSize: '8.5px',
       },
       '.cm-completionIcon-property': {
         backgroundColor: 'var(--warning-soft)',
@@ -225,12 +277,19 @@ function makeEditorTheme(polarity: ThemePolarity) {
       '.cm-completionIcon-namespace::after': {
         content: '"DB"',
       },
-      '.cm-completionIcon-constant, .cm-completionIcon-variable': {
+      '.cm-completionIcon-constant': {
         backgroundColor: 'var(--surface-active)',
         color: 'var(--text-secondary)',
       },
-      '.cm-completionIcon-constant::after, .cm-completionIcon-variable::after': {
+      '.cm-completionIcon-constant::after': {
         content: '"VAL"',
+      },
+      '.cm-completionIcon-variable': {
+        backgroundColor: 'var(--accent-soft)',
+        color: 'var(--accent)',
+      },
+      '.cm-completionIcon-variable::after': {
+        content: '"REF"',
       },
       '.cm-completionIcon-text': {
         backgroundColor: 'var(--surface-active)',
@@ -282,18 +341,22 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   connectingId,
   database,
   initialSql,
+  scriptId,
+  scriptName,
   objectTree,
   polarity,
   onChangeTarget,
   onConnectConn,
   onSqlChange,
+  onSavedScript,
+  onDirtyChange,
   onMetricsChange,
-  onOpenExportResult,
   onNotify,
 }) => {
   const defaultQuery = useMemo(() => initialSql ?? '', [initialSql]);
 
   const [sqlText, setSqlText] = useState(defaultQuery);
+  const [lastSavedSql, setLastSavedSql] = useState(defaultQuery);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [activeStmtIdx, setActiveStmtIdx] = useState(0);
@@ -302,14 +365,42 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     'SQL 工作台就绪 — 支持方言高亮、表名/字段自动补全与执行历史记录。',
   ]);
   const [historyList, setHistoryList] = useState<QueryHistoryEntry[]>([]);
+  const [saveScriptOpen, setSaveScriptOpen] = useState(false);
+  const [scriptNameDraft, setScriptNameDraft] = useState('');
   const [subTab, setSubTab] = useState<'results' | 'messages' | 'history'>('results');
-  const [schemaMap, setSchemaMap] = useState<Record<string, string[]>>({});
+  const [resultWhereInput, setResultWhereInput] = useState('');
+  const [appliedResultWhere, setAppliedResultWhere] = useState('');
+  const [selectedResultRows, setSelectedResultRows] = useState<Set<number>>(new Set());
+  const lastSelectedRowPosRef = useRef<number | null>(null);
+  const [rowCtxMenu, setRowCtxMenu] = useState<{
+    x: number;
+    y: number;
+    rowOrigIdx: number;
+    colIdx: number;
+    cell: CellValue;
+  } | null>(null);
+  const rowCtxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [resultCellDetail, setResultCellDetail] = useState<{
+    colName: string;
+    dataType?: string;
+    value: CellValue;
+  } | null>(null);
   const [editorHeight, setEditorHeight] = useState(220);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const schemaDetailsRef = useRef<Record<string, TableColumnInfo[]>>({});
   const loadedSchemasRef = useRef<Record<string, TableColumnInfo[]>>({});
+  const loadedTablesByDbRef = useRef<Record<string, SqlTableSummary[]>>({});
+  const completionDataRef = useRef<SqlCompletionData>({
+    driver: conn.driver,
+    currentDatabase: database,
+    databases: [],
+    tablesByDb: {},
+    tableColumns: {},
+  });
+  completionDataRef.current.driver = conn.driver;
+  completionDataRef.current.currentDatabase = database;
   const contextualCompletionSourceRef = useRef(
-    createContextualSqlCompletionSource(() => schemaDetailsRef.current),
+    createContextualSqlCompletionSource(() => completionDataRef.current),
   );
 
   const editorHostRef = useRef<HTMLDivElement | null>(null);
@@ -317,6 +408,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const themeCompartment = useRef(new Compartment());
   const sqlCompartment = useRef(new Compartment());
   const runRef = useRef<() => void>(() => {});
+  const saveTriggerRef = useRef<() => void>(() => {});
   const runTokenRef = useRef(0);
   const activeQueryIdRef = useRef<string | null>(null);
   const onSqlChangeRef = useRef(onSqlChange);
@@ -324,30 +416,76 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const tabIdRef = useRef(tabId);
   tabIdRef.current = tabId;
 
-  // Load schema columns for autocomplete from object tree
+  // Load database tables & column schemas for context-aware autocomplete
   useEffect(() => {
     let cancelled = false;
     async function loadAutocompleteSchema() {
-      const dbNode =
-        objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
-      if (!dbNode || dbNode.tables.length === 0) {
-        if (!cancelled) {
-          schemaDetailsRef.current = {};
-          setSchemaMap({});
+      const dbList = objectTree?.databases ?? [];
+      const databases = dbList.map((d) => d.name);
+      const tablesByDb: Record<string, SqlTableSummary[]> = {};
+      for (const db of dbList) {
+        const tableCacheKey = `${conn.id}\0${db.name}`;
+        if (db.tables.length > 0) {
+          const summaries: SqlTableSummary[] = db.tables.map((t) => ({
+            name: t.name,
+            kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+          }));
+          tablesByDb[db.name] = summaries;
+          loadedTablesByDbRef.current[tableCacheKey] = summaries;
+        } else {
+          tablesByDb[db.name] = loadedTablesByDbRef.current[tableCacheKey] ?? [];
         }
-        return;
       }
 
-      const nextMap: Record<string, string[]> = {};
+      const dbNode =
+        dbList.find((d) => d.name === database) ?? dbList[0];
+
+      if (dbNode) {
+        const tableCacheKey = `${conn.id}\0${dbNode.name}`;
+        if (
+          dbNode.tables.length === 0 &&
+          dbNode.tablesLoaded === false &&
+          !loadedTablesByDbRef.current[tableCacheKey]
+        ) {
+          try {
+            const fetchedTables = await api.listDatabaseTables(conn.id, dbNode.name);
+            if (!cancelled) {
+              const summaries: SqlTableSummary[] = fetchedTables.map((t) => ({
+                name: t.name,
+                kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+              }));
+              loadedTablesByDbRef.current[tableCacheKey] = summaries;
+              tablesByDb[dbNode.name] = summaries;
+            }
+          } catch {
+            // ignore transient table list fetch error
+          }
+        }
+      }
+
+      const activeTables = dbNode ? tablesByDb[dbNode.name] ?? [] : [];
       const nextDetails: Record<string, TableColumnInfo[]> = {};
-      for (const t of dbNode.tables) {
+      for (const t of activeTables) {
+        if (!dbNode) break;
         const cacheKey = `${conn.id}\0${dbNode.name}\0${t.name}`;
         const cached = loadedSchemasRef.current[cacheKey];
-        nextMap[t.name] = cached ? cached.map((c) => c.name) : [];
         if (cached) nextDetails[t.name] = cached;
       }
 
-      const topTables = dbNode.tables.slice(0, 15);
+      if (!cancelled) {
+        schemaDetailsRef.current = nextDetails;
+        completionDataRef.current = {
+          driver: conn.driver,
+          currentDatabase: dbNode?.name ?? database,
+          databases,
+          tablesByDb,
+          tableColumns: nextDetails,
+        };
+      }
+
+      if (!dbNode || activeTables.length === 0) return;
+
+      const topTables = activeTables.slice(0, 15);
       await Promise.all(
         topTables.map(async (t) => {
           const cacheKey = `${conn.id}\0${dbNode.name}\0${t.name}`;
@@ -360,36 +498,48 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
               comment: c.comment,
             }));
             loadedSchemasRef.current[cacheKey] = infos;
-            nextMap[t.name] = infos.map((c) => c.name);
             nextDetails[t.name] = infos;
           } catch {
-            nextMap[t.name] = [];
+            // ignore schema fetch error
           }
         }),
       );
+
       if (!cancelled) {
-        schemaDetailsRef.current = nextDetails;
-        setSchemaMap(nextMap);
+        schemaDetailsRef.current = { ...nextDetails };
+        completionDataRef.current = {
+          driver: conn.driver,
+          currentDatabase: dbNode.name,
+          databases,
+          tablesByDb,
+          tableColumns: schemaDetailsRef.current,
+        };
       }
     }
     loadAutocompleteSchema();
     return () => {
       cancelled = true;
     };
-  }, [conn.id, database, objectTree]);
+  }, [conn.id, conn.driver, database, objectTree]);
 
   // On-demand schema loader for tables referenced anywhere in the SQL editor
   useEffect(() => {
     const dbNode =
       objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
-    if (!dbNode || dbNode.tables.length === 0) return;
+    if (!dbNode) return;
+
+    const availableSummaries =
+      dbNode.tables.length > 0
+        ? dbNode.tables
+        : completionDataRef.current.tablesByDb[dbNode.name] ?? [];
+    if (availableSummaries.length === 0) return;
 
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       const refs = extractAllDocumentTableRefs(sqlText);
       if (refs.length === 0) return;
 
-      const availableNames = dbNode.tables.map((t) => t.name);
+      const availableNames = availableSummaries.map((t) => t.name);
       const missingTables: string[] = [];
       for (const ref of refs) {
         const resolved = resolveSchemaTableKey(ref.table, availableNames);
@@ -424,13 +574,14 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       if (cancelled || fetchedEntries.length === 0) return;
 
       const nextDetails = { ...schemaDetailsRef.current };
-      const mapPatch: Record<string, string[]> = {};
       for (const [tblName, infos] of fetchedEntries) {
         nextDetails[tblName] = infos;
-        mapPatch[tblName] = infos.map((c) => c.name);
       }
       schemaDetailsRef.current = nextDetails;
-      setSchemaMap((prev) => ({ ...prev, ...mapPatch }));
+      completionDataRef.current = {
+        ...completionDataRef.current,
+        tableColumns: nextDetails,
+      };
     }, 220);
 
     return () => {
@@ -454,7 +605,8 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
 
   const runSql = useCallback(async () => {
     const view = viewRef.current;
-    let queryToRun = view ? view.state.doc.toString() : sqlText;
+    const fullDoc = view ? view.state.doc.toString() : sqlText;
+    let queryToRun = fullDoc;
     if (view) {
       const sel = view.state.selection.main;
       if (!sel.empty) {
@@ -462,7 +614,6 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       }
     }
     if (!queryToRun.trim()) {
-      onNotify('请输入要执行的 SQL 语句', true);
       return;
     }
 
@@ -495,6 +646,11 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       setResult(res);
       setActiveStmtIdx(Math.max(0, defaultIdx));
       setPreviewLimit(500);
+      setResultWhereInput('');
+      setAppliedResultWhere('');
+      setSelectedResultRows(new Set());
+      lastSelectedRowPosRef.current = null;
+      setRowCtxMenu(null);
 
       const nowStr = new Date().toTimeString().slice(0, 8);
       if (stmtList.length > 1) {
@@ -523,7 +679,6 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         ...prev,
       ]);
       setSubTab('messages');
-      onNotify(`SQL 执行失败: ${errMsg}`, true);
       await refreshHistory();
     } finally {
       if (reqToken === runTokenRef.current) {
@@ -531,7 +686,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         setRunning(false);
       }
     }
-  }, [conn.id, database, sqlText, onNotify, refreshHistory]);
+  }, [conn.id, database, sqlText, refreshHistory]);
 
   const cancelRun = async () => {
     runTokenRef.current += 1;
@@ -593,12 +748,24 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           return true;
         },
       },
+      {
+        key: 'Mod-s',
+        run: () => {
+          saveTriggerRef.current();
+          return true;
+        },
+      },
       ...closeBracketsKeymap,
       ...completionKeymap,
       ...defaultKeymap,
       ...historyKeymap,
       indentWithTab,
     ]);
+
+    const tooltipParent =
+      document.getElementById('ferro-tooltip-layer') ??
+      (editorHostRef.current.closest('.ferro-shell') as HTMLElement | null) ??
+      document.body;
 
     const state = EditorState.create({
       doc: sqlText,
@@ -609,18 +776,16 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         history(),
         bracketMatching(),
         closeBrackets(),
-        autocompletion(),
-        placeholder('在此编写 SQL 查询，Ctrl+Enter 运行选中语句或全部脚本...'),
-        sqlCompartment.current.of([
-          sql({
-            dialect: sqlDialect,
-            schema: schemaMap,
-            upperCaseKeywords: true,
-          }),
-          sqlDialect.language.data.of({
-            autocomplete: contextualCompletionSourceRef.current,
-          }),
-        ]),
+        tooltips({
+          position: 'fixed',
+          parent: tooltipParent,
+        }),
+        autocompletion({
+          override: [(ctx) => contextualCompletionSourceRef.current(ctx)],
+          activateOnTyping: true,
+        }),
+        placeholder('在此编写 SQL 查询，Ctrl+Enter 运行（选中内容时仅运行选中语句）...'),
+        sqlCompartment.current.of([sql({ dialect: sqlDialect })]),
         themeCompartment.current.of([
           makeEditorTheme(polarity),
           syntaxHighlighting(polarity === 'dark' ? DARK_HIGHLIGHT : LIGHT_HIGHLIGHT),
@@ -661,30 +826,47 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     });
   }, [polarity]);
 
-  // Reconfigure SQL schema & dialect dynamically
+  // Reconfigure SQL dialect dynamically
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: sqlCompartment.current.reconfigure([
-        sql({
-          dialect: sqlDialect,
-          schema: schemaMap,
-          upperCaseKeywords: true,
-        }),
-        sqlDialect.language.data.of({
-          autocomplete: contextualCompletionSourceRef.current,
-        }),
-      ]),
+      effects: sqlCompartment.current.reconfigure([sql({ dialect: sqlDialect })]),
     });
-  }, [sqlDialect, schemaMap]);
+  }, [sqlDialect]);
 
   const stmtResults = result?.statementResults ?? [];
   const activeStmt = stmtResults.length > 0 ? stmtResults[activeStmtIdx] ?? stmtResults[0] : null;
   const activeCols = activeStmt ? activeStmt.columns : result?.columns ?? [];
   const activeRows = activeStmt ? activeStmt.rows : result?.rows ?? [];
   const activeMsg = activeStmt ? activeStmt.message : result?.message ?? '';
-  const visibleRows = activeRows.slice(0, previewLimit);
+
+  const resultFilterColumns: WhereColumnMeta[] = useMemo(
+    () => activeCols.map((c) => ({ name: c.name, dataType: c.dataType })),
+    [activeCols],
+  );
+
+  const { rows: filteredIndexedRows, error: resultWhereError } = useMemo(
+    () => filterResultRowsByWhere(activeCols, activeRows, appliedResultWhere),
+    [activeCols, activeRows, appliedResultWhere],
+  );
+
+  const applyResultWhere = useCallback(
+    (overrideWhere?: string) => {
+      const next = (overrideWhere !== undefined ? overrideWhere : resultWhereInput).trim();
+      if (overrideWhere !== undefined) {
+        setResultWhereInput(overrideWhere);
+      }
+      setAppliedResultWhere(next);
+      setPreviewLimit(500);
+      setSelectedResultRows(new Set());
+      lastSelectedRowPosRef.current = null;
+      setRowCtxMenu(null);
+    },
+    [resultWhereInput],
+  );
+
+  const visibleRows = filteredIndexedRows.slice(0, previewLimit);
 
   const resultColKeys = useMemo(
     () => activeCols.map((c, idx) => `${c.name}__${idx}`),
@@ -722,33 +904,207 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     }
   };
 
-  const formatBasicSql = () => {
-    const kwRe =
-      /\b(select|from|where|inner join|left join|right join|join|on|group by|order by|having|limit|offset|insert into|values|update|set|delete from|as|and|or|desc|asc)\b/gi;
-    const formatted = sqlText
-      .replace(kwRe, (m) => m.toUpperCase())
-      .replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT)\b/g, '\n$1')
-      .trim();
+  const formatSqlDocument = () => {
+    const view = viewRef.current;
+    if (view) {
+      const sel = view.state.selection.main;
+      if (!sel.empty) {
+        const selectedText = view.state.sliceDoc(sel.from, sel.to);
+        const formatted = formatSql(selectedText);
+        if (!formatted) return;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: formatted },
+          selection: { anchor: sel.from, head: sel.from + formatted.length },
+        });
+        return;
+      }
+    }
+    const formatted = formatSql(sqlText);
+    if (!formatted) return;
     setEditorDoc(formatted);
-    onNotify('已完成 SQL 关键字大写与断行格式化');
   };
 
-  const quickSnippets = useMemo(() => {
-    const dbNode =
-      objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
-    const firstTbl = dbNode?.tables?.[0]?.name;
-    if (!firstTbl) return [];
-    return [
-      {
-        label: `查询 ${firstTbl}`,
-        sql: `SELECT *\nFROM ${firstTbl}\nLIMIT 50;`,
-      },
-      {
-        label: '行数统计',
-        sql: `SELECT COUNT(*) AS total_rows\nFROM ${firstTbl};`,
-      },
-    ];
-  }, [objectTree, database]);
+  const isScriptDirty = scriptId
+    ? sqlText !== lastSavedSql
+    : sqlText.trim().length > 0;
+
+  useEffect(() => {
+    onDirtyChange?.(tabId, isScriptDirty);
+  }, [tabId, isScriptDirty, onDirtyChange]);
+
+  const commitSaveScript = useCallback(
+    (name: string, targetScriptId?: string) => {
+      if (!sqlText.trim()) {
+        onNotify('当前 SQL 编辑器为空', true);
+        return;
+      }
+      const nextAll = saveSqlScript({
+        id: targetScriptId,
+        name,
+        sql: sqlText,
+        driver: conn.driver,
+        connectionId: conn.id,
+        database,
+      });
+      const savedEntry =
+        (targetScriptId ? nextAll.find((s) => s.id === targetScriptId) : nextAll[0]) ??
+        nextAll[0];
+      setLastSavedSql(sqlText);
+      setSaveScriptOpen(false);
+      setScriptNameDraft('');
+      if (savedEntry) {
+        onSavedScript?.(tabId, savedEntry, nextAll);
+      }
+      onNotify(
+        targetScriptId
+          ? `已更新脚本「${savedEntry?.name ?? name}」`
+          : `已保存脚本「${savedEntry?.name ?? name}」到左侧列表`,
+      );
+    },
+    [sqlText, conn.driver, conn.id, database, tabId, onSavedScript, onNotify],
+  );
+
+  const handleTriggerSaveScript = useCallback(() => {
+    if (!sqlText.trim()) {
+      onNotify('当前 SQL 编辑器为空', true);
+      return;
+    }
+    if (scriptId) {
+      commitSaveScript(scriptName || '未命名脚本', scriptId);
+    } else {
+      setScriptNameDraft('');
+      setSaveScriptOpen((v) => !v);
+    }
+  }, [sqlText, scriptId, scriptName, commitSaveScript, onNotify]);
+
+  saveTriggerRef.current = handleTriggerSaveScript;
+
+  const handleSaveCollectionScript = (e: React.FormEvent) => {
+    e.preventDefault();
+    commitSaveScript(scriptNameDraft, scriptId);
+  };
+
+  const handleRowClick = (
+    viewIdx: number,
+    origIdx: number,
+    e: React.MouseEvent<HTMLTableRowElement>,
+  ) => {
+    const isToggle = e.ctrlKey || e.metaKey;
+    const isRange = e.shiftKey;
+
+    if (isRange && lastSelectedRowPosRef.current !== null) {
+      const start = Math.min(lastSelectedRowPosRef.current, viewIdx);
+      const end = Math.max(lastSelectedRowPosRef.current, viewIdx);
+      const rangeSet = new Set<number>(isToggle ? selectedResultRows : []);
+      for (let i = start; i <= end; i += 1) {
+        const rowItem = filteredIndexedRows[i];
+        if (rowItem) rangeSet.add(rowItem.origIdx);
+      }
+      setSelectedResultRows(rangeSet);
+      return;
+    }
+
+    if (isToggle) {
+      setSelectedResultRows((prev) => {
+        const next = new Set(prev);
+        if (next.has(origIdx)) next.delete(origIdx);
+        else next.add(origIdx);
+        return next;
+      });
+      lastSelectedRowPosRef.current = viewIdx;
+      return;
+    }
+
+    setSelectedResultRows(new Set([origIdx]));
+    lastSelectedRowPosRef.current = viewIdx;
+  };
+
+  const handleRowContextMenu = (
+    viewIdx: number,
+    origIdx: number,
+    colIdx: number,
+    cell: CellValue,
+    e: React.MouseEvent<HTMLTableCellElement>,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selectedResultRows.has(origIdx)) {
+      setSelectedResultRows(new Set([origIdx]));
+      lastSelectedRowPosRef.current = viewIdx;
+    }
+    const menuW = 200;
+    const menuH = 290;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setRowCtxMenu({ x, y, rowOrigIdx: origIdx, colIdx, cell });
+  };
+
+  useEffect(() => {
+    if (!rowCtxMenu) return;
+    const close = () => setRowCtxMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (rowCtxMenuRef.current && e.target instanceof Node && rowCtxMenuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [rowCtxMenu]);
+
+  const copySingleCell = async (cell: CellValue) => {
+    const txt =
+      cell === null || cell === undefined
+        ? 'NULL'
+        : typeof cell === 'object'
+          ? JSON.stringify(cell, null, 2)
+          : String(cell);
+    const ok = await copyTextToClipboard(txt);
+    onNotify(ok ? '已复制单元格内容' : '复制失败，请检查剪贴板权限', !ok);
+  };
+
+  const copyResultRows = async (kind: 'tsv' | 'json' | 'md' | 'insert') => {
+    const picked =
+      selectedResultRows.size > 0
+        ? filteredIndexedRows.filter((item) => selectedResultRows.has(item.origIdx)).map((i) => i.row)
+        : filteredIndexedRows.map((i) => i.row);
+    if (picked.length === 0) {
+      onNotify('当前没有可复制的结果行', true);
+      return;
+    }
+    let text = '';
+    if (kind === 'tsv') text = formatRowsAsTsv(activeCols, picked);
+    else if (kind === 'json') text = formatRowsAsJson(activeCols, picked);
+    else if (kind === 'md') text = formatRowsAsMarkdown(activeCols, picked);
+    else {
+      const targetTable = inferTableNameFromSql(activeStmt?.sqlPreview || sqlText);
+      text = formatRowsAsInsertSql(conn.driver, targetTable, activeCols, picked);
+    }
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      const labelMap = {
+        tsv: 'TSV 表格',
+        json: 'JSON',
+        md: 'Markdown 表格',
+        insert: 'INSERT SQL',
+      };
+      onNotify(`已复制 ${picked.length} 行结果（${labelMap[kind]}）`);
+    } else {
+      onNotify('复制失败，请检查剪贴板权限', true);
+    }
+  };
 
   const startSplitResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -783,51 +1139,58 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            disabled={running}
-            onClick={runSql}
-            className="btn-ferro btn-ferro-accent disabled:opacity-50"
-          >
-            <Play size={13} fill="currentColor" />
-            <span>{running ? '执行中...' : '运行 (Ctrl+Enter)'}</span>
-          </button>
-
-          {running && (
+          {running ? (
             <button
               type="button"
-              onClick={cancelRun}
-              className="btn-ferro"
-              style={{ color: 'var(--danger)' }}
+              onClick={() => void cancelRun()}
+              className="btn-ferro w-[144px] justify-center shrink-0"
+              style={{
+                color: 'var(--danger)',
+                borderColor: 'var(--danger)',
+                background: 'var(--danger-soft)',
+              }}
+              title="停止当前正在执行的 SQL"
             >
-              <span>取消</span>
+              <Square size={11} fill="currentColor" />
+              <span>停止执行</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void runSql()}
+              className="btn-ferro btn-ferro-accent w-[144px] justify-center shrink-0"
+              title="运行 SQL（有选中内容时仅运行选中语句，Ctrl+Enter）"
+            >
+              <Play size={13} fill="currentColor" />
+              <span>运行 (Ctrl+Enter)</span>
             </button>
           )}
 
-          <button type="button" onClick={formatBasicSql} className="btn-ferro">
+          <button
+            type="button"
+            onClick={formatSqlDocument}
+            className="btn-ferro"
+            title="词法级 SQL 格式化（有选中内容时仅格式化选中部分）"
+          >
             <Sparkles size={13} />
             <span>格式化</span>
           </button>
 
-          {activeCols.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                onOpenExportResult({
-                  label: activeStmt
-                    ? `语句 #${activeStmt.index} (${activeStmt.sqlPreview})`
-                    : '当前查询结果集',
-                  columns: activeCols,
-                  rows: activeRows,
-                  sql: sqlText,
-                })
-              }
-              className="btn-ferro"
-            >
-              <Download size={13} />
-              <span>导出结果</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleTriggerSaveScript}
+            className={`btn-ferro ${saveScriptOpen || isScriptDirty ? 'btn-ferro-accent' : ''}`}
+            title={
+              scriptId
+                ? '保存修改到左侧已保存脚本 (Ctrl+S)'
+                : '保存 SQL 脚本到左侧脚本列表 (Ctrl+S)'
+            }
+          >
+            {scriptId && !isScriptDirty ? <Check size={13} /> : <BookmarkPlus size={13} />}
+            <span>
+              {scriptId ? (isScriptDirty ? '保存修改' : '已保存') : '保存脚本'}
+            </span>
+          </button>
 
           <span className="w-px h-5 mx-0.5" style={{ background: 'var(--border-color)' }} />
 
@@ -891,20 +1254,50 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
             )}
           </div>
         </div>
+      </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {quickSnippets.map((snip) => (
+      {/* Inline Save Script Bar */}
+      {saveScriptOpen && (
+        <form
+          onSubmit={handleSaveCollectionScript}
+          className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+          style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+        >
+          <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+            <span className="font-semibold shrink-0" style={{ color: 'var(--text-secondary)' }}>
+              脚本名称:
+            </span>
+            <input
+              autoFocus
+              type="text"
+              value={scriptNameDraft}
+              onChange={(e) => setScriptNameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setSaveScriptOpen(false);
+                }
+              }}
+              placeholder="例如: 统计近7天活跃用户"
+              className="input-ferro flex-1 max-w-xs"
+            />
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button type="submit" className="btn-ferro btn-ferro-accent">
+              <BookmarkPlus size={12} />
+              <span>保存到列表</span>
+            </button>
             <button
-              key={snip.label}
               type="button"
-              onClick={() => setEditorDoc(snip.sql)}
+              onClick={() => setSaveScriptOpen(false)}
               className="btn-ferro"
             >
-              {snip.label}
+              <X size={12} />
+              <span>取消</span>
             </button>
-          ))}
-        </div>
-      </div>
+          </div>
+        </form>
+      )}
 
       {/* CodeMirror 6 Editor */}
       <div
@@ -934,7 +1327,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
 
       {/* Result Sub-tabs */}
       <div
-        className="px-4 py-1.5 border-b flex items-center justify-between text-xs"
+        className="px-4 py-1.5 border-b flex items-center justify-between text-xs shrink-0"
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
         <div className="flex items-center gap-4">
@@ -983,7 +1376,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       {/* Multi-statement switcher */}
       {subTab === 'results' && stmtResults.length > 1 && (
         <div
-          className="px-4 py-1.5 border-b flex items-center gap-1.5 overflow-x-auto nice-scroll text-xs"
+          className="px-4 py-1.5 border-b flex items-center gap-1.5 overflow-x-auto nice-scroll text-xs shrink-0"
           style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
         >
           {stmtResults.map((st, idx) => {
@@ -995,6 +1388,11 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                 onClick={() => {
                   setActiveStmtIdx(idx);
                   setPreviewLimit(500);
+                  setResultWhereInput('');
+                  setAppliedResultWhere('');
+                  setSelectedResultRows(new Set());
+                  lastSelectedRowPosRef.current = null;
+                  setRowCtxMenu(null);
                 }}
                 className={`px-2 py-1 rounded-lg border font-mono cursor-pointer shrink-0 transition ${
                   active ? 'font-semibold' : ''
@@ -1018,42 +1416,63 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         <div className="flex-1 min-h-0 flex flex-col">
           {result && activeCols.length > 0 ? (
             <>
-              {activeRows.length > previewLimit && (
+              {/* WHERE Filter Bar */}
+              <div
+                className="px-4 py-1.5 border-b flex items-center gap-2 text-xs shrink-0"
+                style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+              >
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    applyResultWhere();
+                  }}
+                  className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[380px]"
+                >
+                  <WhereFilterInput
+                    value={resultWhereInput}
+                    appliedWhere={appliedResultWhere}
+                    onChange={setResultWhereInput}
+                    onSubmit={applyResultWhere}
+                    columns={resultFilterColumns}
+                    driver={conn.driver}
+                    placeholder="WHERE 条件过滤 (回车执行)..."
+                    className="flex-1 min-w-[180px] max-w-[300px]"
+                  />
+                  <button type="submit" className="btn-ferro shrink-0">
+                    筛选
+                  </button>
+                </form>
+
+                {resultWhereError ? (
+                  <span className="text-[11px] truncate" style={{ color: 'var(--danger)' }}>
+                    {resultWhereError}
+                  </span>
+                ) : appliedResultWhere.trim() ? (
+                  <span className="mono-num text-[11px] shrink-0" style={{ color: 'var(--accent)' }}>
+                    匹配 {filteredIndexedRows.length} / {activeRows.length} 行
+                  </span>
+                ) : null}
+              </div>
+
+              {filteredIndexedRows.length > previewLimit && (
                 <div
-                  className="px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
                   style={{ borderColor: 'var(--border-color)', background: 'var(--accent-soft)' }}
                 >
                   <span>
                     为保证流畅渲染，当前预览前 <strong>{visibleRows.length}</strong> /{' '}
-                    <strong>{activeRows.length}</strong> 行
+                    <strong>{filteredIndexedRows.length}</strong> 行
                   </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewLimit((n) => n + 500)}
-                      className="btn-ferro"
-                    >
-                      加载更多 (+500)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenExportResult({
-                          label: activeStmt
-                            ? `语句 #${activeStmt.index} (${activeStmt.sqlPreview})`
-                            : '当前查询结果集',
-                          columns: activeCols,
-                          rows: activeRows,
-                          sql: sqlText,
-                        })
-                      }
-                      className="btn-ferro btn-ferro-accent"
-                    >
-                      流式导出完整结果
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewLimit((n) => n + 500)}
+                    className="btn-ferro"
+                  >
+                    加载更多 (+500)
+                  </button>
                 </div>
               )}
+
               <div className="flex-1 overflow-auto nice-scroll">
                 <table
                   ref={resultTableRef}
@@ -1077,9 +1496,11 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                         const colKey = resultColKeys[colIdx];
                         return (
                           <th key={colKey} data-col-key={colKey}>
-                            <div className="flex items-center gap-1.5 pr-2 overflow-hidden">
-                              <span className="truncate">{c.name}</span>
-                              <span className="opacity-60 font-mono text-xs shrink-0">
+                            <div className="flex items-center gap-1.5 pr-2 overflow-hidden leading-none">
+                              <span className="font-mono text-xs font-semibold leading-none truncate">
+                                {c.name}
+                              </span>
+                              <span className="opacity-60 font-mono text-[11px] leading-none shrink-0">
                                 {c.dataType}
                               </span>
                             </div>
@@ -1100,37 +1521,71 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {visibleRows.map((r, rIdx) => (
-                      <tr key={rIdx}>
-                        <td
-                          className="mono-num text-center"
-                          style={{ color: 'var(--text-muted)', background: 'var(--island-bg)' }}
+                    {visibleRows.map(({ row: r, origIdx }, viewIdx) => {
+                      const isSelected = selectedResultRows.has(origIdx);
+                      return (
+                        <tr
+                          key={origIdx}
+                          onClick={(e) => handleRowClick(viewIdx, origIdx, e)}
+                          style={isSelected ? { background: 'var(--accent-soft)' } : undefined}
                         >
-                          {rIdx + 1}
-                        </td>
-                        {r.map((cell, cIdx) => (
                           <td
-                            key={cIdx}
-                            className={typeof cell === 'number' ? 'mono-num' : ''}
-                            style={{ color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)' }}
+                            className="mono-num text-center select-none cursor-pointer"
+                            style={{
+                              color: isSelected ? 'var(--accent)' : 'var(--text-muted)',
+                              background: isSelected ? 'var(--accent-soft)' : 'var(--island-bg)',
+                              fontWeight: isSelected ? 600 : undefined,
+                            }}
+                            onContextMenu={(e) =>
+                              handleRowContextMenu(viewIdx, origIdx, 0, r[0] ?? null, e)
+                            }
                           >
-                            {cell === null
-                              ? 'NULL'
-                              : typeof cell === 'object'
-                                ? JSON.stringify(cell)
-                                : String(cell)}
+                            {viewIdx + 1}
                           </td>
-                        ))}
-                      </tr>
-                    ))}
-                    {activeRows.length === 0 && (
+                          {r.map((cell, cIdx) => {
+                            const colMeta = activeCols[cIdx];
+                            return (
+                              <td
+                                key={cIdx}
+                                className={`cursor-pointer select-none ${typeof cell === 'number' ? 'mono-num' : ''}`}
+                                style={{
+                                  color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)',
+                                  background: isSelected ? 'var(--accent-soft)' : undefined,
+                                }}
+                                title="单击选行 · Ctrl/Shift 多选 · 右键菜单 · 双击看详情"
+                                onContextMenu={(e) => handleRowContextMenu(viewIdx, origIdx, cIdx, cell, e)}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setResultCellDetail({
+                                    colName: colMeta?.name ?? `col_${cIdx + 1}`,
+                                    dataType: colMeta?.dataType,
+                                    value: cell,
+                                  });
+                                }}
+                              >
+                                {cell === null
+                                  ? 'NULL'
+                                  : typeof cell === 'object'
+                                    ? JSON.stringify(cell)
+                                    : String(cell)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                    {filteredIndexedRows.length === 0 && (
                       <tr>
                         <td
                           colSpan={activeCols.length + 1}
                           className="text-center py-8 text-xs"
-                          style={{ color: 'var(--text-muted)' }}
+                          style={{ color: resultWhereError ? 'var(--danger)' : 'var(--text-muted)' }}
                         >
-                          查询返回 0 行（列头元数据已保留，可直接点击「导出结果」导出表头）
+                          {resultWhereError
+                            ? `过滤条件有误：${resultWhereError}`
+                            : activeRows.length === 0
+                              ? '查询返回 0 行'
+                              : '没有匹配当前过滤条件的结果行'}
                         </td>
                       </tr>
                     )}
@@ -1215,6 +1670,155 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           ))}
         </div>
       )}
+
+      {/* Result Table Row Context Menu */}
+      {rowCtxMenu &&
+        createPortal(
+          <div
+            ref={rowCtxMenuRef}
+            className="fixed z-[160] min-w-[200px] py-1.5 rounded-xl border shadow-2xl text-xs select-none"
+            style={{
+              left: `${rowCtxMenu.x}px`,
+              top: `${rowCtxMenu.y}px`,
+              background: 'var(--island-bg)',
+              borderColor: 'var(--border-strong)',
+              backdropFilter: 'blur(18px)',
+              color: 'var(--text-primary)',
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div
+              className="px-3 py-1 text-[11px] border-b mb-1 flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+            >
+              <span>已选中 {Math.max(1, selectedResultRows.size)} 行</span>
+              <span className="font-mono truncate max-w-[96px]">
+                {activeCols[rowCtxMenu.colIdx]?.name ?? `col_${rowCtxMenu.colIdx + 1}`}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const cell = rowCtxMenu.cell;
+                setRowCtxMenu(null);
+                void copySingleCell(cell);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--accent)' }} />
+              <span>复制单元格内容</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const { colIdx, cell } = rowCtxMenu;
+                const colMeta = activeCols[colIdx];
+                setRowCtxMenu(null);
+                setResultCellDetail({
+                  colName: colMeta?.name ?? `col_${colIdx + 1}`,
+                  dataType: colMeta?.dataType,
+                  value: cell,
+                });
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Maximize2 size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>查看单元格详情</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copyResultRows('tsv');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--accent)' }} />
+              <span>复制为 TSV (Excel)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copyResultRows('json');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 JSON</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copyResultRows('md');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 Markdown 表格</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copyResultRows('insert');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 INSERT SQL</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                setSelectedResultRows(new Set(filteredIndexedRows.map((i) => i.origIdx)));
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <CheckSquare size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>全选当前结果 ({filteredIndexedRows.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                setSelectedResultRows(new Set());
+                lastSelectedRowPosRef.current = null;
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X size={12} />
+              <span>取消选中</span>
+            </button>
+          </div>,
+          document.querySelector('.ferro-shell') ?? document.body,
+        )}
+
+      {/* Read-only Cell Detail Modal for SQL Query Results */}
+      <CellDetailModal
+        open={resultCellDetail !== null}
+        readOnly
+        columnName={resultCellDetail?.colName ?? ''}
+        dataType={resultCellDetail?.dataType}
+        initialValue={resultCellDetail?.value ?? null}
+        onClose={() => setResultCellDetail(null)}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

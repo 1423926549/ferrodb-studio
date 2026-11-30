@@ -9,8 +9,9 @@ interface CellDetailModalProps {
   dataType?: string;
   comment?: string | null;
   initialValue: CellValue;
+  readOnly?: boolean;
   onClose: () => void;
-  onApply: (val: string, asNull: boolean) => void;
+  onApply?: (val: string, asNull: boolean) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -30,6 +31,7 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
   dataType,
   comment,
   initialValue,
+  readOnly = false,
   onClose,
   onApply,
   onNotify,
@@ -51,7 +53,7 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onClose();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      } else if (!readOnly && onApply && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
         onApply(draft, isNull);
@@ -59,7 +61,7 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, draft, isNull, onClose, onApply]);
+  }, [open, draft, isNull, readOnly, onClose, onApply]);
 
   if (!open) return null;
 
@@ -105,9 +107,6 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'rgba(2, 6, 16, 0.7)', backdropFilter: 'blur(6px)' }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
     >
       <div
         className="w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden flex flex-col"
@@ -176,29 +175,41 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
               <span>复制内容</span>
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setDraft('');
-              setIsNull(true);
-            }}
-            className="btn-ferro"
-            style={
-              isNull
-                ? { borderColor: 'var(--warning)', color: 'var(--warning)', background: 'var(--warning-soft)' }
-                : undefined
-            }
-          >
-            设为 NULL
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setDraft('');
+                setIsNull(true);
+              }}
+              className="btn-ferro"
+              style={
+                isNull
+                  ? { borderColor: 'var(--warning)', color: 'var(--warning)', background: 'var(--warning-soft)' }
+                  : undefined
+              }
+            >
+              设为 NULL
+            </button>
+          )}
         </div>
 
         <div className="p-4 flex-1 min-h-0 flex flex-col">
           <textarea
             autoFocus
+            readOnly={readOnly}
             value={draft}
-            placeholder={isNull ? '当前值为 NULL（直接输入即可转为非空文本）' : '输入单元格内容...'}
+            placeholder={
+              readOnly
+                ? isNull
+                  ? 'NULL'
+                  : ''
+                : isNull
+                  ? '当前值为 NULL（直接输入即可转为非空文本）'
+                  : '输入单元格内容...'
+            }
             onChange={(e) => {
+              if (readOnly) return;
               setDraft(e.target.value);
               setIsNull(false);
             }}
@@ -212,20 +223,22 @@ export const CellDetailModal: React.FC<CellDetailModalProps> = ({
           style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
         >
           <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-            Ctrl + Enter 应用修改 · Esc 取消
+            {readOnly ? 'Esc 关闭（只读结果集，支持格式化 JSON 与复制）' : 'Ctrl + Enter 应用修改 · Esc 取消'}
           </span>
           <div className="flex items-center gap-2">
             <button type="button" onClick={onClose} className="btn-ferro">
-              取消
+              {readOnly ? '关闭' : '取消'}
             </button>
-            <button
-              type="button"
-              onClick={() => onApply(draft, isNull)}
-              className="btn-ferro btn-ferro-accent"
-            >
-              <Check size={13} />
-              <span>应用修改</span>
-            </button>
+            {!readOnly && onApply && (
+              <button
+                type="button"
+                onClick={() => onApply(draft, isNull)}
+                className="btn-ferro btn-ferro-accent"
+              >
+                <Check size={13} />
+                <span>应用修改</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

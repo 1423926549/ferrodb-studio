@@ -2,13 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bell,
-  Check,
   CheckCircle2,
-  Copy,
   Trash2,
   X,
 } from 'lucide-react';
-import { copyTextToClipboard } from '../utils/clipboard';
 
 export interface NotificationItem {
   id: string;
@@ -81,43 +78,13 @@ export const NotificationBellButton: React.FC<NotificationBellButtonProps> = ({
   );
 };
 
-interface CopyButtonProps {
-  text: string;
-}
-
-const CopyMessageButton: React.FC<CopyButtonProps> = ({ text }) => {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    void copyTextToClipboard(text).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={handleCopy}
-      className="px-1.5 py-0.5 rounded-md inline-flex items-center gap-1 text-[11px] font-medium hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer transition"
-      style={{ color: copied ? 'var(--success)' : 'var(--text-secondary)' }}
-      title="复制完整内容"
-    >
-      {copied ? <Check size={11} /> : <Copy size={11} />}
-      <span>{copied ? '已复制' : '复制'}</span>
-    </button>
-  );
-};
-
 interface ToastCardProps {
   item: NotificationItem;
   onDismiss: (id: string) => void;
 }
 
 const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
-  const remainingRef = useRef<number>(3200);
+  const remainingRef = useRef<number>(item.isError ? 2800 : 1500);
   const startedAtRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
 
@@ -126,7 +93,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
       startedAtRef.current = Date.now();
       timerRef.current = window.setTimeout(() => {
         onDismiss(item.id);
-      }, Math.max(400, remainingRef.current));
+      }, Math.max(300, remainingRef.current));
     };
 
     scheduleDismiss();
@@ -143,7 +110,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
     window.clearTimeout(timerRef.current);
     timerRef.current = null;
     const elapsed = Date.now() - startedAtRef.current;
-    remainingRef.current = Math.max(500, remainingRef.current - elapsed);
+    remainingRef.current = Math.max(300, remainingRef.current - elapsed);
   };
 
   const handleMouseLeave = () => {
@@ -151,7 +118,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
       onDismiss(item.id);
-    }, Math.max(500, remainingRef.current));
+    }, Math.max(300, remainingRef.current));
   };
 
   return (
@@ -188,7 +155,6 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              <CopyMessageButton text={item.msg} />
               <button
                 type="button"
                 onClick={() => onDismiss(item.id)}
@@ -428,7 +394,6 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      <CopyMessageButton text={item.msg} />
                       <button
                         type="button"
                         onClick={() => onRemoveHistoryItem(item.id)}

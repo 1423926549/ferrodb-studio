@@ -127,19 +127,30 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                 setCtxMenu({ tabId: tab.id, index: idx, x, y });
               }}
               className={`tab-item group ${isActive ? 'active' : ''}`}
-              title={`${tab.title}（右键查看标签操作）`}
+              title={`${tab.title}${tab.isDirty ? '（有未保存修改）' : ''}（右键查看标签操作）`}
             >
               <span style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}>
                 {iconForKind(tab.kind)}
               </span>
-              <span className="max-w-[180px] truncate">{tab.title}</span>
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <span className="max-w-[180px] truncate">{tab.title}</span>
+                {tab.kind === 'sql' && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 transition-opacity ${
+                      tab.isDirty ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                    }`}
+                    style={{ background: 'var(--accent)' }}
+                    title={tab.isDirty ? '有未保存的修改 (Ctrl+S 保存)' : undefined}
+                  />
+                )}
+              </span>
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onCloseTab(tab.id);
                 }}
-                className="p-0.5 rounded opacity-60 hover:opacity-100 cursor-pointer"
+                className="p-0.5 rounded opacity-60 hover:opacity-100 cursor-pointer shrink-0"
                 title="关闭标签页"
               >
                 <X size={12} />

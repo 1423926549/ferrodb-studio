@@ -112,6 +112,17 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   }, [tables, filter, kindFilter]);
 
   useEffect(() => {
+    const onRefreshActive = (e: Event) => {
+      const detail = (e as CustomEvent<{ tabId?: string }>).detail;
+      if (detail?.tabId === tabId) {
+        onRefreshTables();
+      }
+    };
+    window.addEventListener('ferro:refresh-active-tab', onRefreshActive);
+    return () => window.removeEventListener('ferro:refresh-active-tab', onRefreshActive);
+  }, [tabId, onRefreshTables]);
+
+  useEffect(() => {
     onMetricsChange(tabId, {
       rowLabel: `共 ${tables.length} 张表/视图`,
       latencyMs: 0,

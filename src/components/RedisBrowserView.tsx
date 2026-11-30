@@ -1,7 +1,28 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Database, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react';
+import {
+  Braces,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
+  Database,
+  Folder,
+  FolderOpen,
+  List,
+  ListTree,
+  Minimize2,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { api } from '../api/tauri';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { FerroSelect } from './FerroSelect';
 import type {
   CapsuleMetrics,
@@ -81,6 +102,128 @@ function renderHighlightedKey(key: string, rawQuery: string): React.ReactNode {
   );
 }
 
+const REDIS_VIEW_MODE_STORAGE_KEY = 'ferrodb_redis_view_mode';
+
+interface JsonAnalysis {
+  kind: 'empty' | 'json' | 'invalid-json' | 'text';
+  pretty?: string;
+  minified?: string;
+}
+
+function analyzeJsonValue(raw: string): JsonAnalysis {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'empty' };
+  const looksStructured = trimmed.startsWith('{') || trimmed.startsWith('[');
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed === 'object' && parsed !== null) {
+      return {
+        kind: 'json',
+        pretty: JSON.stringify(parsed, null, 2),
+        minified: JSON.stringify(parsed),
+      };
+    }
+    return { kind: 'text' };
+  } catch {
+    return { kind: looksStructured ? 'invalid-json' : 'text' };
+  }
+}
+
+interface RedisTreeFolder {
+  kind: 'folder';
+  path: string;
+  label: string;
+  totalKeys: number;
+  children: RedisTreeNode[];
+}
+
+interface RedisTreeLeaf {
+  kind: 'leaf';
+  label: string;
+  item: RedisKeyItem;
+}
+
+type RedisTreeNode = RedisTreeFolder | RedisTreeLeaf;
+
+function buildRedisKeyTree(items: RedisKeyItem[]): RedisTreeNode[] {
+  interface MutableFolder {
+    path: string;
+    label: string;
+    folders: Map<string, MutableFolder>;
+    leaves: RedisTreeLeaf[];
+  }
+
+  const root: MutableFolder = { path: '', label: '', folders: new Map(), leaves: [] };
+
+  for (const item of items) {
+    const parts = item.key.split(':');
+    if (parts.length <= 1) {
+      root.leaves.push({ kind: 'leaf', label: item.key, item });
+      continue;
+    }
+    let cur = root;
+    let curPath = '';
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i] || '(empty)';
+      curPath = curPath ? `${curPath}:${parts[i]}` : parts[i];
+      let nextFolder = cur.folders.get(seg);
+      if (!nextFolder) {
+        nextFolder = {
+          path: curPath,
+          label: seg,
+          folders: new Map(),
+          leaves: [],
+        };
+        cur.folders.set(seg, nextFolder);
+      }
+      cur = nextFolder;
+    }
+    const leafSeg = parts[parts.length - 1] || '(empty)';
+    cur.leaves.push({ kind: 'leaf', label: leafSeg, item });
+  }
+
+  const finalize = (node: MutableFolder): { nodes: RedisTreeNode[]; total: number } => {
+    const folderNodes: RedisTreeFolder[] = [];
+    let total = node.leaves.length;
+
+    const sortedFolders = Array.from(node.folders.values()).sort((a, b) =>
+      a.label.localeCompare(b.label),
+    );
+    for (const f of sortedFolders) {
+      const sub = finalize(f);
+      total += sub.total;
+      folderNodes.push({
+        kind: 'folder',
+        path: f.path,
+        label: f.label,
+        totalKeys: sub.total,
+        children: sub.nodes,
+      });
+    }
+
+    const sortedLeaves = node.leaves
+      .slice()
+      .sort((a, b) => a.item.key.localeCompare(b.item.key));
+
+    return {
+      nodes: [...folderNodes, ...sortedLeaves],
+      total,
+    };
+  };
+
+  return finalize(root).nodes;
+}
+
+function collectFolderPaths(nodes: RedisTreeNode[], out: string[] = []): string[] {
+  for (const n of nodes) {
+    if (n.kind === 'folder') {
+      out.push(n.path);
+      collectFolderPaths(n.children, out);
+    }
+  }
+  return out;
+}
+
 interface StructuredEditorProps {
   keyType: SupportedRedisType;
   strVal: string;
@@ -92,6 +235,7 @@ interface StructuredEditorProps {
   zsetRows: ZsetRow[];
   onZsetRowsChange: (rows: ZsetRow[]) => void;
   compact?: boolean;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 const StructuredRedisValueEditor: React.FC<StructuredEditorProps> = ({
@@ -105,28 +249,170 @@ const StructuredRedisValueEditor: React.FC<StructuredEditorProps> = ({
   zsetRows,
   onZsetRowsChange,
   compact = false,
+  onNotify,
 }) => {
+  const [stringViewMode, setStringViewMode] = useState<'edit' | 'preview'>('edit');
+  const jsonInfo = useMemo(
+    () => (keyType === 'STRING' && !compact ? analyzeJsonValue(strVal) : null),
+    [keyType, compact, strVal],
+  );
+
   if (keyType === 'STRING') {
+    if (compact) {
+      return (
+        <textarea
+          value={strVal}
+          onChange={(e) => onStrValChange(e.target.value)}
+          placeholder="输入 String 值..."
+          spellCheck={false}
+          className="w-full font-mono text-xs outline-none nice-scroll h-32 p-3 rounded-xl border resize-y"
+          style={{
+            background: 'var(--surface-bg)',
+            borderColor: 'var(--border-color)',
+            color: 'var(--text-primary)',
+          }}
+        />
+      );
+    }
+
+    const badgeLabel =
+      jsonInfo?.kind === 'json'
+        ? 'JSON 有效'
+        : jsonInfo?.kind === 'invalid-json'
+          ? 'JSON 格式有误'
+          : jsonInfo?.kind === 'empty'
+            ? '空字符串'
+            : '纯文本';
+    const badgeColor =
+      jsonInfo?.kind === 'json'
+        ? 'var(--success)'
+        : jsonInfo?.kind === 'invalid-json'
+          ? 'var(--danger)'
+          : 'var(--text-muted)';
+    const badgeBg =
+      jsonInfo?.kind === 'json'
+        ? 'var(--success-soft)'
+        : jsonInfo?.kind === 'invalid-json'
+          ? 'var(--danger-soft)'
+          : 'var(--surface-hover)';
+
     return (
-      <textarea
-        value={strVal}
-        onChange={(e) => onStrValChange(e.target.value)}
-        placeholder="输入 String 值..."
-        className={`w-full font-mono text-xs outline-none nice-scroll ${
-          compact
-            ? 'h-32 p-3 rounded-xl border resize-y'
-            : 'flex-1 p-4 resize-none bg-transparent'
-        }`}
-        style={
-          compact
-            ? {
-                background: 'var(--surface-bg)',
-                borderColor: 'var(--border-color)',
-                color: 'var(--text-primary)',
-              }
-            : { color: 'var(--text-primary)' }
-        }
-      />
+      <div className="flex-1 min-h-0 flex flex-col">
+        <div
+          className="px-3.5 py-1.5 border-b flex items-center justify-between gap-2 flex-wrap text-xs shrink-0"
+          style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+        >
+          <div className="flex items-center gap-2">
+            <span
+              className="px-2 py-0.5 rounded font-mono text-[11px] font-semibold"
+              style={{ background: badgeBg, color: badgeColor }}
+            >
+              {badgeLabel}
+            </span>
+            <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {strVal.length} 字符
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg border text-[11px]"
+              style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
+            >
+              <button
+                type="button"
+                onClick={() => setStringViewMode('edit')}
+                className="px-2 py-0.5 rounded-md cursor-pointer font-medium transition"
+                style={{
+                  background: stringViewMode === 'edit' ? 'var(--accent-soft)' : 'transparent',
+                  color: stringViewMode === 'edit' ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                disabled={jsonInfo?.kind !== 'json'}
+                onClick={() => setStringViewMode('preview')}
+                className="px-2 py-0.5 rounded-md cursor-pointer font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
+                style={{
+                  background: stringViewMode === 'preview' ? 'var(--accent-soft)' : 'transparent',
+                  color: stringViewMode === 'preview' ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+                title={jsonInfo?.kind === 'json' ? '只读 JSON 格式化预览' : '仅在内容为合法 JSON 时可用'}
+              >
+                JSON 预览
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (jsonInfo?.pretty) {
+                  onStrValChange(jsonInfo.pretty);
+                } else {
+                  onNotify?.('当前内容不是可格式化的 JSON', true);
+                }
+              }}
+              className="btn-ferro py-1 px-2 text-[11px]"
+              title="原地格式化为缩进 JSON"
+            >
+              <Braces size={11} />
+              <span>格式化</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (jsonInfo?.minified) {
+                  onStrValChange(jsonInfo.minified);
+                  setStringViewMode('edit');
+                } else {
+                  onNotify?.('当前内容不是可压缩的 JSON', true);
+                }
+              }}
+              className="btn-ferro py-1 px-2 text-[11px]"
+              title="压缩为单行 JSON"
+            >
+              <Minimize2 size={11} />
+              <span>压缩</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await copyTextToClipboard(
+                  stringViewMode === 'preview' && jsonInfo?.pretty ? jsonInfo.pretty : strVal,
+                );
+                if (ok) onNotify?.('已复制 Value 内容');
+                else onNotify?.('复制失败，请检查剪贴板权限', true);
+              }}
+              className="btn-ferro py-1 px-2 text-[11px]"
+            >
+              <Copy size={11} />
+              <span>复制</span>
+            </button>
+          </div>
+        </div>
+
+        {stringViewMode === 'preview' && jsonInfo?.pretty ? (
+          <pre
+            className="flex-1 overflow-auto nice-scroll p-4 m-0 font-mono text-xs leading-6 select-text cursor-text whitespace-pre-wrap"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {jsonInfo.pretty}
+          </pre>
+        ) : (
+          <textarea
+            value={strVal}
+            onChange={(e) => onStrValChange(e.target.value)}
+            placeholder="输入 String 值..."
+            spellCheck={false}
+            className="flex-1 p-4 w-full font-mono text-xs leading-6 outline-none nice-scroll resize-none bg-transparent"
+            style={{ color: 'var(--text-primary)' }}
+          />
+        )}
+      </div>
     );
   }
 
@@ -341,10 +627,18 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
   const [origSnapshot, setOrigSnapshot] = useState<RedisEditSnapshot | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // CLI terminal state + resizable height
+  // Key view mode (flat list vs colon-grouped tree)
+  const [keyViewMode, setKeyViewMode] = useState<'list' | 'tree'>(() =>
+    localStorage.getItem(REDIS_VIEW_MODE_STORAGE_KEY) === 'tree' ? 'tree' : 'list',
+  );
+  const [expandedTreePaths, setExpandedTreePaths] = useState<Set<string>>(() => new Set());
+
+  // CLI terminal state + collapsible height + command history
   const [cliInput, setCliInput] = useState('');
   const [cliLogs, setCliLogs] = useState<{ cmd: string; out: string; ms: number }[]>([]);
   const [cliHeight, setCliHeight] = useState(148);
+  const [cliCollapsed, setCliCollapsed] = useState(false);
+  const [cliHistoryIdx, setCliHistoryIdx] = useState(-1);
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -903,11 +1197,46 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
     }
   };
 
+  const keyTree = useMemo(() => buildRedisKeyTree(keys), [keys]);
+  const allTreeFolderPaths = useMemo(() => collectFolderPaths(keyTree), [keyTree]);
+
+  const changeKeyViewMode = (mode: 'list' | 'tree') => {
+    setKeyViewMode(mode);
+    localStorage.setItem(REDIS_VIEW_MODE_STORAGE_KEY, mode);
+    if (mode === 'tree' && expandedTreePaths.size === 0 && allTreeFolderPaths.length > 0) {
+      setExpandedTreePaths(new Set(allTreeFolderPaths.filter((p) => !p.includes(':'))));
+    }
+  };
+
+  const toggleTreeFolder = (folderPath: string) => {
+    setExpandedTreePaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) next.delete(folderPath);
+      else next.add(folderPath);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onRefreshActive = (e: Event) => {
+      const detailEv = (e as CustomEvent<{ tabId?: string }>).detail;
+      if (detailEv?.tabId === tabId) {
+        void scanKeys(activeScanPatternRef.current);
+        if (selectedKey) {
+          void loadKeyDetail(selectedKey);
+        }
+      }
+    };
+    window.addEventListener('ferro:refresh-active-tab', onRefreshActive);
+    return () => window.removeEventListener('ferro:refresh-active-tab', onRefreshActive);
+  }, [tabId, scanKeys, selectedKey, loadKeyDetail]);
+
   const handleRunCli = async (e: React.FormEvent) => {
     e.preventDefault();
     const cmd = cliInput.trim();
     if (!cmd) return;
     setCliInput('');
+    setCliHistoryIdx(-1);
     try {
       const res = await api.redisExecCommand(conn.id, cmd, dbIndex);
       setCliLogs((prev) => [...prev, { cmd, out: res.output, ms: res.executionMs }]);
@@ -915,6 +1244,69 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
       setCliLogs((prev) => [...prev, { cmd, out: `ERR: ${String(err)}`, ms: 0 }]);
     }
   };
+
+  const renderTreeNodes = (nodes: RedisTreeNode[], depth = 0): React.ReactNode =>
+    nodes.map((node) => {
+      if (node.kind === 'folder') {
+        const isOpen = expandedTreePaths.has(node.path);
+        return (
+          <div key={`folder:${node.path}`} className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => toggleTreeFolder(node.path)}
+              className="w-full py-1.5 px-2 rounded-lg flex items-center justify-between gap-2 text-left text-xs cursor-pointer hover:bg-[var(--surface-hover)] transition-colors"
+              style={{ paddingLeft: `${8 + depth * 14}px` }}
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                {isOpen ? (
+                  <ChevronDown size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                ) : (
+                  <ChevronRight size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                )}
+                {isOpen ? (
+                  <FolderOpen size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                ) : (
+                  <Folder size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                )}
+                <span className="font-mono font-semibold truncate">{node.label}</span>
+              </span>
+              <span
+                className="mono-num text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                style={{ background: 'var(--surface-bg)', color: 'var(--text-muted)' }}
+              >
+                {node.totalKeys}
+              </span>
+            </button>
+            {isOpen && <div className="space-y-0.5">{renderTreeNodes(node.children, depth + 1)}</div>}
+          </div>
+        );
+      }
+
+      const active = selectedKey === node.item.key;
+      return (
+        <button
+          key={`leaf:${node.item.key}`}
+          type="button"
+          data-redis-key={node.item.key}
+          onClick={() => setSelectedKey(node.item.key)}
+          className="w-full py-1.5 pr-2 rounded-lg border flex items-center justify-between gap-2 text-left text-xs cursor-pointer transition-colors"
+          style={{
+            paddingLeft: `${22 + depth * 14}px`,
+            background: active ? 'var(--accent-soft)' : 'var(--surface-bg)',
+            borderColor: active ? 'var(--accent)' : 'transparent',
+          }}
+          title={`${node.item.key} (${node.item.keyType})`}
+        >
+          <span className="font-mono truncate">{node.label}</span>
+          <span
+            className="font-mono text-[10px] px-1.5 rounded shrink-0"
+            style={{ background: 'var(--island-bg)', color: 'var(--accent)' }}
+          >
+            {node.item.keyType}
+          </span>
+        </button>
+      );
+    });
 
   const startCliResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1051,42 +1443,102 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
           className="w-full md:w-72 border-b md:border-b-0 md:border-r overflow-y-auto nice-scroll p-2.5 space-y-1.5"
           style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
         >
-          <div
-            className="px-1.5 py-1 flex items-center justify-between text-[11px] font-mono"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            <span>已加载 {keys.length} 个 Key</span>
-            <span>{hasMore ? '还有更多' : '已全部加载'}</span>
-          </div>
-          {keys.map((k) => {
-            const active = selectedKey === k.key;
-            return (
-              <button
-                key={k.key}
-                type="button"
-                data-redis-key={k.key}
-                onClick={() => setSelectedKey(k.key)}
-                className="w-full text-left p-2 rounded-xl border cursor-pointer transition text-xs space-y-1"
-                style={{
-                  background: active ? 'var(--accent-soft)' : 'var(--surface-bg)',
-                  borderColor: active ? 'var(--accent)' : 'var(--border-color)',
-                }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold truncate">{k.key}</span>
-                  <span
-                    className="font-mono text-xs px-1.5 rounded shrink-0"
-                    style={{ background: 'var(--island-bg)', color: 'var(--accent)' }}
+          <div className="px-1 py-1 flex items-center justify-between gap-1.5">
+            <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+              {keys.length} Key{hasMore ? '+' : ''}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {keyViewMode === 'tree' && allTreeFolderPaths.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedTreePaths(new Set(allTreeFolderPaths))}
+                    className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="展开全部层级"
                   >
-                    {k.keyType}
-                  </span>
-                </div>
-                <div className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
-                  TTL: {k.ttl < 0 ? 'PERSIST' : `${k.ttl}s`}
-                </div>
-              </button>
-            );
-          })}
+                    <ChevronsUpDown size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedTreePaths(new Set())}
+                    className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="折叠全部层级"
+                  >
+                    <ChevronsDownUp size={12} />
+                  </button>
+                </>
+              )}
+
+              <div
+                className="inline-flex items-center p-0.5 rounded-lg border text-[11px]"
+                style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => changeKeyViewMode('list')}
+                  className="px-1.5 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer transition"
+                  style={{
+                    background: keyViewMode === 'list' ? 'var(--accent-soft)' : 'transparent',
+                    color: keyViewMode === 'list' ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                  title="列表视图"
+                >
+                  <List size={11} />
+                  <span>列表</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => changeKeyViewMode('tree')}
+                  className="px-1.5 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer transition"
+                  style={{
+                    background: keyViewMode === 'tree' ? 'var(--accent-soft)' : 'transparent',
+                    color: keyViewMode === 'tree' ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                  title="按冒号 : 前缀分组树形视图"
+                >
+                  <ListTree size={11} />
+                  <span>树形</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {keyViewMode === 'tree' ? (
+            <div className="space-y-0.5">{renderTreeNodes(keyTree)}</div>
+          ) : (
+            keys.map((k) => {
+              const active = selectedKey === k.key;
+              return (
+                <button
+                  key={k.key}
+                  type="button"
+                  data-redis-key={k.key}
+                  onClick={() => setSelectedKey(k.key)}
+                  className="w-full text-left p-2 rounded-xl border cursor-pointer transition text-xs space-y-1"
+                  style={{
+                    background: active ? 'var(--accent-soft)' : 'var(--surface-bg)',
+                    borderColor: active ? 'var(--accent)' : 'var(--border-color)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold truncate">{k.key}</span>
+                    <span
+                      className="font-mono text-xs px-1.5 rounded shrink-0"
+                      style={{ background: 'var(--island-bg)', color: 'var(--accent)' }}
+                    >
+                      {k.keyType}
+                    </span>
+                  </div>
+                  <div className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
+                    TTL: {k.ttl < 0 ? 'PERSIST' : `${k.ttl}s`}
+                  </div>
+                </button>
+              );
+            })
+          )}
           {hasMore && (
             <button
               type="button"
@@ -1176,6 +1628,7 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
 
               {SUPPORTED_TYPES.has(detail.keyType) ? (
                 <StructuredRedisValueEditor
+                  key={detail.key}
                   keyType={detail.keyType as SupportedRedisType}
                   strVal={editStringVal}
                   onStrValChange={setEditStringVal}
@@ -1185,6 +1638,7 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
                   onListRowsChange={setEditListRows}
                   zsetRows={editZsetRows}
                   onZsetRowsChange={setEditZsetRows}
+                  onNotify={onNotify}
                 />
               ) : (
                 <pre className="flex-1 overflow-auto nice-scroll p-4 m-0 font-mono text-xs leading-6">
@@ -1202,62 +1656,133 @@ export const RedisBrowserView: React.FC<RedisBrowserViewProps> = ({
           )}
 
           {/* Resizable Grip Bar for CLI Terminal */}
+          {!cliCollapsed && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              title="上下拖拽调整 Redis 命令终端高度（双击重置）"
+              onMouseDown={startCliResize}
+              onDoubleClick={() => setCliHeight(148)}
+              className="h-2 shrink-0 border-t flex items-center justify-center cursor-row-resize select-none group"
+              style={{
+                borderColor: 'var(--border-color)',
+                background: 'var(--island-bg)',
+              }}
+            >
+              <span
+                className="w-10 h-0.5 rounded-full transition-all group-hover:w-16"
+                style={{ background: 'var(--border-strong)' }}
+              />
+            </div>
+          )}
+
+          {/* Collapsible Live Redis CLI Header */}
           <div
-            role="separator"
-            aria-orientation="horizontal"
-            title="上下拖拽调整 Redis 命令终端高度（双击重置）"
-            onMouseDown={startCliResize}
-            onDoubleClick={() => setCliHeight(148)}
-            className="h-2 shrink-0 border-t flex items-center justify-center cursor-row-resize select-none group"
-            style={{
-              borderColor: 'var(--border-color)',
-              background: 'var(--island-bg)',
-            }}
+            className="h-[34px] px-3 border-t flex items-center justify-between gap-2 text-xs shrink-0"
+            style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
           >
-            <span
-              className="w-10 h-0.5 rounded-full transition-all group-hover:w-16"
-              style={{ background: 'var(--border-strong)' }}
-            />
+            <button
+              type="button"
+              onClick={() => setCliCollapsed((v) => !v)}
+              className="inline-flex items-center gap-1.5 font-mono font-semibold cursor-pointer hover:opacity-85"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {cliCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <Terminal size={12} style={{ color: 'var(--accent)' }} />
+              <span>Redis CLI · db{dbIndex}</span>
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              {!cliCollapsed && cliLogs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCliLogs([]);
+                    setCliHistoryIdx(-1);
+                  }}
+                  className="px-2 py-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-[11px] cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  清空输出
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCliCollapsed((v) => !v)}
+                className="px-2 py-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-[11px] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {cliCollapsed ? '展开终端' : '折叠'}
+              </button>
+            </div>
           </div>
 
-          {/* Live Redis CLI */}
-          <div
-            className="px-3 pb-3 pt-1 flex flex-col gap-2 shrink-0"
-            style={{ height: `${cliHeight}px`, background: 'var(--island-bg)' }}
-          >
+          {/* Live Redis CLI Body */}
+          {!cliCollapsed && (
             <div
-              className="flex-1 min-h-0 overflow-y-auto nice-scroll font-mono text-xs p-2.5 rounded-xl border space-y-1.5"
-              style={{ background: 'var(--surface-bg)', borderColor: 'var(--border-color)' }}
+              className="px-3 pb-3 pt-1 flex flex-col gap-2 shrink-0"
+              style={{ height: `${cliHeight}px`, background: 'var(--island-bg)' }}
             >
-              {cliLogs.length === 0 ? (
-                <div style={{ color: 'var(--text-muted)' }}>
-                  // 实时 Redis 命令终端 (db{dbIndex}) — 可输入 PING, DBSIZE, INFO server, KEYS *
-                </div>
-              ) : (
-                cliLogs.map((entry, idx) => (
-                  <div key={idx}>
-                    <div style={{ color: 'var(--accent)' }}>redis[db{dbIndex}]&gt; {entry.cmd}</div>
-                    <pre className="m-0 whitespace-pre-wrap">{entry.out}</pre>
+              <div
+                className="flex-1 min-h-0 overflow-y-auto nice-scroll font-mono text-xs p-2.5 rounded-xl border space-y-1.5"
+                style={{ background: 'var(--surface-bg)', borderColor: 'var(--border-color)' }}
+              >
+                {cliLogs.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    // 实时 Redis 命令终端 (db{dbIndex}) — 可输入 PING, DBSIZE, INFO server, KEYS *（↑/↓ 翻阅历史）
                   </div>
-                ))
-              )}
+                ) : (
+                  cliLogs.map((entry, idx) => (
+                    <div key={idx}>
+                      <div style={{ color: 'var(--accent)' }}>redis[db{dbIndex}]&gt; {entry.cmd}</div>
+                      <pre className="m-0 whitespace-pre-wrap">{entry.out}</pre>
+                    </div>
+                  ))
+                )}
+              </div>
+              <form onSubmit={handleRunCli} className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-xs font-bold" style={{ color: 'var(--accent)' }}>
+                  redis[db{dbIndex}]&gt;
+                </span>
+                <input
+                  type="text"
+                  value={cliInput}
+                  onChange={(e) => {
+                    setCliInput(e.target.value);
+                    setCliHistoryIdx(-1);
+                  }}
+                  onKeyDown={(e) => {
+                    if (cliLogs.length === 0) return;
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const nextIdx =
+                        cliHistoryIdx < 0
+                          ? cliLogs.length - 1
+                          : Math.max(0, cliHistoryIdx - 1);
+                      setCliHistoryIdx(nextIdx);
+                      setCliInput(cliLogs[nextIdx]?.cmd ?? '');
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      if (cliHistoryIdx < 0) return;
+                      if (cliHistoryIdx >= cliLogs.length - 1) {
+                        setCliHistoryIdx(-1);
+                        setCliInput('');
+                      } else {
+                        const nextIdx = cliHistoryIdx + 1;
+                        setCliHistoryIdx(nextIdx);
+                        setCliInput(cliLogs[nextIdx]?.cmd ?? '');
+                      }
+                    }
+                  }}
+                  placeholder="输入 Redis 命令并回车执行（↑/↓ 历史命令）..."
+                  className="input-ferro flex-1 font-mono"
+                />
+                <button type="submit" className="btn-ferro btn-ferro-accent">
+                  执行
+                </button>
+              </form>
             </div>
-            <form onSubmit={handleRunCli} className="flex items-center gap-2 shrink-0">
-              <span className="font-mono text-xs font-bold" style={{ color: 'var(--accent)' }}>
-                redis[db{dbIndex}]&gt;
-              </span>
-              <input
-                type="text"
-                value={cliInput}
-                onChange={(e) => setCliInput(e.target.value)}
-                placeholder="输入 Redis 命令并回车执行..."
-                className="input-ferro flex-1 font-mono"
-              />
-              <button type="submit" className="btn-ferro btn-ferro-accent">
-                执行
-              </button>
-            </form>
-          </div>
+          )}
         </div>
       </div>
 

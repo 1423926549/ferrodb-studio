@@ -88,6 +88,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
+  const [pageJumpInput, setPageJumpInput] = useState('1');
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [whereInput, setWhereInput] = useState('');
@@ -164,7 +165,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         page,
         pageSize,
         sortColumn: sortCol,
-        sortDir,
+        sortDir: sortCol ? sortDir : null,
         whereClause: appliedWhere || null,
         queryId,
       });
@@ -191,6 +192,22 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    setPageJumpInput(String(page));
+  }, [page]);
+
+  useEffect(() => {
+    const onRefreshActive = (e: Event) => {
+      const detail = (e as CustomEvent<{ tabId?: string }>).detail;
+      if (detail?.tabId === tabId) {
+        void loadSchema();
+        void loadData();
+      }
+    };
+    window.addEventListener('ferro:refresh-active-tab', onRefreshActive);
+    return () => window.removeEventListener('ferro:refresh-active-tab', onRefreshActive);
+  }, [tabId, loadSchema, loadData]);
 
   const handleCancelLoad = useCallback(async () => {
     const qid = activeQueryIdRef.current;
@@ -371,10 +388,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   }, [tabId, result, tableName, page, pendingCount, handleRequestCommit, onMetricsChange]);
 
   const handleSort = (colName: string) => {
-    if (sortCol === colName) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
+    if (sortCol !== colName) {
       setSortCol(colName);
+      setSortDir('asc');
+    } else if (sortDir === 'asc') {
+      setSortDir('desc');
+    } else {
+      setSortCol(null);
       setSortDir('asc');
     }
     setPage(1);
@@ -716,7 +736,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     <div ref={rootRef} className="flex-1 min-h-0 flex flex-col">
       {/* Toolbar */}
       <div
-        className="min-h-[48px] px-4 py-2 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
+        className="relative min-h-[48px] px-4 py-2 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -866,17 +886,17 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <span>表结构</span>
           </button>
         </div>
-      </div>
 
-      {/* Loading Progress Bar */}
-      {loading && (
-        <div
-          className="h-[2px] w-full overflow-hidden shrink-0"
-          style={{ background: 'var(--border-color)' }}
-        >
-          <div className="ferro-loading-bar h-full" />
-        </div>
-      )}
+        {/* Loading Progress Bar (overlay on toolbar bottom edge so grid never shifts) */}
+        {loading && (
+          <div
+            className="pointer-events-none absolute left-0 right-0 bottom-0 h-[2px] overflow-hidden z-10"
+            style={{ background: 'var(--border-color)' }}
+          >
+            <div className="ferro-loading-bar h-full" />
+          </div>
+        )}
+      </div>
 
       {/* Grid */}
       <div className="flex-1 overflow-auto nice-scroll">
@@ -939,22 +959,34 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         : undefined
                     }
                   >
-                    <div className="flex items-center gap-1.5 pr-2 overflow-hidden">
+                    <div className="flex items-center gap-1.5 pr-2 overflow-hidden leading-none">
                       {col.isPrimaryKey && (
                         <span
-                          className="px-1 rounded font-mono text-xs shrink-0"
+                          className="px-1 py-0.5 rounded font-mono text-[10px] leading-none shrink-0"
                           style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                         >
                           PK
                         </span>
                       )}
-                      <span className="truncate">{col.name}</span>
-                      <span className="opacity-60 font-mono text-xs shrink-0">{col.dataType}</span>
+                      <span className="font-mono text-xs font-semibold leading-none truncate">
+                        {col.name}
+                      </span>
+                      <span className="opacity-60 font-mono text-[11px] leading-none shrink-0">
+                        {col.dataType}
+                      </span>
                       {sortCol === col.name &&
                         (sortDir === 'asc' ? (
-                          <ArrowUp size={12} className="shrink-0" />
+                          <ArrowUp
+                            size={12}
+                            className="shrink-0"
+                            style={{ color: 'var(--accent)' }}
+                          />
                         ) : (
-                          <ArrowDown size={12} className="shrink-0" />
+                          <ArrowDown
+                            size={12}
+                            className="shrink-0"
+                            style={{ color: 'var(--accent)' }}
+                          />
                         ))}
                     </div>
                     <div
@@ -1170,9 +1202,44 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <ChevronLeft size={14} />
             <span>上一页</span>
           </button>
-          <span className="mono-num font-semibold px-2">
-            {page} / {totalPages}
-          </span>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const parsed = parseInt(pageJumpInput.trim(), 10);
+              if (Number.isFinite(parsed) && parsed >= 1) {
+                const clamped = Math.min(totalPages, Math.max(1, parsed));
+                setPage(clamped);
+                setPageJumpInput(String(clamped));
+              } else {
+                setPageJumpInput(String(page));
+              }
+            }}
+            className="inline-flex items-center gap-1.5"
+          >
+            <input
+              type="text"
+              inputMode="numeric"
+              value={pageJumpInput}
+              onChange={(e) => setPageJumpInput(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={() => {
+                const parsed = parseInt(pageJumpInput.trim(), 10);
+                if (Number.isFinite(parsed) && parsed >= 1) {
+                  const clamped = Math.min(totalPages, Math.max(1, parsed));
+                  if (clamped !== page) setPage(clamped);
+                  setPageJumpInput(String(clamped));
+                } else {
+                  setPageJumpInput(String(page));
+                }
+              }}
+              aria-label="跳转页码"
+              title="输入页码后按回车直达"
+              className="input-ferro h-[26px] w-14 py-0 px-1.5 text-center mono-num font-semibold"
+            />
+            <span className="mono-num font-semibold" style={{ color: 'var(--text-secondary)' }}>
+              / {totalPages}
+            </span>
+          </form>
           <button
             type="button"
             disabled={page >= totalPages}

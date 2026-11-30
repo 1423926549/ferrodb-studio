@@ -24,6 +24,12 @@ import { TableDesignerView } from './components/TableDesignerView';
 import { TopbarIsland } from './components/TopbarIsland';
 import { UpdateModal } from './components/UpdateModal';
 import { WorkspaceTabs } from './components/WorkspaceTabs';
+import {
+  deleteSqlScript,
+  listSavedSqlScripts,
+  renameSqlScript,
+  type SavedSqlScript,
+} from './utils/savedSqlScripts';
 import type {
   CapsuleMetrics,
   ConnectionConfig,
@@ -35,6 +41,8 @@ import type {
 
 const POLARITY_STORAGE_KEY = 'ferrodb_polarity';
 const WORKSPACE_SESSION_KEY = 'ferrodb_workspace_session_v1';
+const SIDEBAR_WIDTH_STORAGE_KEY = 'ferrodb_sidebar_width';
+const DEFAULT_SIDEBAR_WIDTH = 285;
 
 interface PersistedSession {
   activeConnId: string | null;
@@ -48,6 +56,12 @@ export const App: React.FC = () => {
     const saved = localStorage.getItem(POLARITY_STORAGE_KEY);
     return saved === 'light' ? 'light' : 'dark';
   });
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+    return Number.isFinite(raw) && raw >= 210 && raw <= 520 ? raw : DEFAULT_SIDEBAR_WIDTH;
+  });
+  const sidebarResizingRef = useRef(false);
 
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
   const [activeConnId, setActiveConnId] = useState<string | null>(null);
@@ -75,6 +89,8 @@ export const App: React.FC = () => {
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
+
+  const [savedScripts, setSavedScripts] = useState<SavedSqlScript[]>(() => listSavedSqlScripts());
 
   // Modals & Toast
   const [connModalOpen, setConnModalOpen] = useState(false);
@@ -388,8 +404,8 @@ export const App: React.FC = () => {
           .filter((t) => !(t.kind === 'designer' && t.isNewTable))
           .map((t) =>
             t.kind === 'sql'
-              ? { ...t, initialSql: sqlDraftsRef.current[t.id] ?? t.initialSql }
-              : t,
+              ? { ...t, initialSql: sqlDraftsRef.current[t.id] ?? t.initialSql, isDirty: undefined }
+              : { ...t, isDirty: undefined },
           );
         const cleanIds = new Set(cleanTabs.map((t) => t.id));
         const cleanDrafts: Record<string, string> = {};
@@ -433,12 +449,105 @@ export const App: React.FC = () => {
     [persistWorkspaceSession],
   );
 
-  // Global Ctrl+K shortcut + suppress default WebView2 browser context menu
+  // Global desktop shortcuts + suppress default WebView2 browser context menu
+  const hasAnyModalOpenRef = useRef(false);
+  hasAnyModalOpenRef.current =
+    connModalOpen ||
+    createDbConn !== null ||
+    renameTableTarget !== null ||
+    updateModalOpen ||
+    cmdOpen ||
+    transferState.open ||
+    confirmState.open;
+
+  const activeConnForShortcutsRef = useRef<ConnectionConfig | null>(null);
+  const openSqlTabRef = useRef<
+    (conn: ConnectionConfig | null, database?: string, initialSql?: string) => void
+  >(() => {});
+  const handleCloseTabRef = useRef<(tabId: string) => void>(() => {});
+
+  const startSidebarResize = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    sidebarResizingRef.current = true;
+    let latestW = startW;
+
+    const handleMouseMove = (ev: MouseEvent) => {
+      const next = Math.max(210, Math.min(520, startW + (ev.clientX - startX)));
+      latestW = next;
+      setSidebarWidth(next);
+    };
+
+    const handleMouseUp = () => {
+      sidebarResizingRef.current = false;
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(latestW));
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  }, [sidebarWidth]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (e.isComposing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const lower = e.key.toLowerCase();
+
+      if (mod && lower === 'k') {
         e.preventDefault();
         setCmdOpen((v) => !v);
+        return;
+      }
+
+      if (hasAnyModalOpenRef.current || document.querySelector('.fixed.inset-0.z-50')) return;
+
+      if (mod && lower === 't' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        openSqlTabRef.current(activeConnForShortcutsRef.current);
+        return;
+      }
+
+      if (mod && lower === 'w' && !e.shiftKey && !e.altKey) {
+        const curId = activeTabIdRef.current;
+        if (curId) {
+          e.preventDefault();
+          handleCloseTabRef.current(curId);
+        }
+        return;
+      }
+
+      if (e.ctrlKey && e.key === 'Tab') {
+        const curTabs = tabsRef.current;
+        if (curTabs.length > 1) {
+          e.preventDefault();
+          const idx = curTabs.findIndex((t) => t.id === activeTabIdRef.current);
+          const nextIdx = e.shiftKey
+            ? (idx <= 0 ? curTabs.length - 1 : idx - 1)
+            : (idx + 1) % curTabs.length;
+          const nextTab = curTabs[nextIdx];
+          if (nextTab) {
+            setActiveTabId(nextTab.id);
+            setActiveConnId(nextTab.connectionId);
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'F5' && !mod && !e.altKey) {
+        e.preventDefault();
+        const curId = activeTabIdRef.current;
+        if (curId) {
+          window.dispatchEvent(
+            new CustomEvent('ferro:refresh-active-tab', { detail: { tabId: curId } }),
+          );
+        }
       }
     };
     const onContextMenu = (e: MouseEvent) => {
@@ -454,10 +563,10 @@ export const App: React.FC = () => {
       }
       e.preventDefault();
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('contextmenu', onContextMenu);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('contextmenu', onContextMenu);
     };
   }, []);
@@ -564,7 +673,7 @@ export const App: React.FC = () => {
                   connectionId: targetConn.id,
                   driver: targetConn.driver,
                   database: undefined,
-                  title: `查询 · ${targetConn.name}`,
+                  title: t.scriptName || `查询 · ${targetConn.name}`,
                 }
               : t,
           ),
@@ -592,7 +701,7 @@ export const App: React.FC = () => {
                 connectionId: targetConn.id,
                 driver: targetConn.driver,
                 database: resolvedDb,
-                title: `查询 · ${targetConn.name}`,
+                title: t.scriptName || `查询 · ${targetConn.name}`,
               }
             : t,
         ),
@@ -784,6 +893,107 @@ export const App: React.FC = () => {
     [notify, openOrFocusTab, trees],
   );
 
+  const handleOpenSavedScript = useCallback(
+    (script: SavedSqlScript) => {
+      const existing = tabsRef.current.find((t) => t.scriptId === script.id);
+      if (existing) {
+        setActiveTabId(existing.id);
+        setActiveConnId(existing.connectionId);
+        return;
+      }
+      const targetConn =
+        (script.connectionId
+          ? sqlConnections.find((c) => c.id === script.connectionId)
+          : undefined) ??
+        (activeConn && activeConn.driver !== 'redis' ? activeConn : undefined) ??
+        sqlConnections.find((c) => c.driver === script.driver) ??
+        sqlConnections[0];
+      if (!targetConn) {
+        notify('请先创建一个 SQL 数据库连接后再打开脚本', true);
+        return;
+      }
+      setActiveConnId(targetConn.id);
+      const db = script.database ?? trees[targetConn.id]?.databases?.[0]?.name;
+      openOrFocusTab({
+        id: `script:${script.id}`,
+        kind: 'sql',
+        title: script.name,
+        connectionId: targetConn.id,
+        driver: targetConn.driver,
+        database: db,
+        initialSql: script.sql,
+        scriptId: script.id,
+        scriptName: script.name,
+      });
+    },
+    [activeConn, notify, openOrFocusTab, sqlConnections, trees],
+  );
+
+  const handleSqlScriptSaved = useCallback(
+    (tabId: string, script: SavedSqlScript, allScripts: SavedSqlScript[]) => {
+      setSavedScripts(allScripts);
+      sqlDraftsRef.current[tabId] = script.sql;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                title: script.name,
+                scriptId: script.id,
+                scriptName: script.name,
+                initialSql: script.sql,
+                isDirty: false,
+              }
+            : t,
+        ),
+      );
+    },
+    [],
+  );
+
+  const handleSqlTabDirtyChange = useCallback((tabId: string, dirty: boolean) => {
+    setTabs((prev) => {
+      const target = prev.find((t) => t.id === tabId);
+      if (!target || Boolean(target.isDirty) === dirty) return prev;
+      return prev.map((t) => (t.id === tabId ? { ...t, isDirty: dirty } : t));
+    });
+  }, []);
+
+  const handleRenameSavedScript = useCallback(
+    (id: string, nextName: string) => {
+      const trimmed = nextName.trim();
+      if (!trimmed) return;
+      setSavedScripts(renameSqlScript(id, trimmed));
+      setTabs((prev) =>
+        prev.map((t) => (t.scriptId === id ? { ...t, title: trimmed, scriptName: trimmed } : t)),
+      );
+      notify(`已重命名脚本为「${trimmed}」`);
+    },
+    [notify],
+  );
+
+  const handleDeleteSavedScript = useCallback(
+    (id: string) => {
+      const target = savedScripts.find((s) => s.id === id);
+      setSavedScripts(deleteSqlScript(id));
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.scriptId === id
+            ? {
+                ...t,
+                scriptId: undefined,
+                scriptName: undefined,
+                isDirty: false,
+                title: t.title || 'SQL 查询',
+              }
+            : t,
+        ),
+      );
+      notify(target ? `已删除脚本「${target.name}」` : '已删除脚本');
+    },
+    [savedScripts, notify],
+  );
+
   const handleCloseTab = (tabId: string) => {
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
@@ -795,6 +1005,10 @@ export const App: React.FC = () => {
       return next;
     });
   };
+
+  activeConnForShortcutsRef.current = activeConn;
+  openSqlTabRef.current = openSqlTab;
+  handleCloseTabRef.current = handleCloseTab;
 
   const handleCloseOtherTabs = (tabId: string) => {
     setTabs((prev) => prev.filter((t) => t.id === tabId));
@@ -926,6 +1140,15 @@ export const App: React.FC = () => {
         }
       }
     }
+    for (const sc of savedScripts) {
+      cmds.push({
+        id: `script-${sc.id}`,
+        label: `打开脚本 · ${sc.name} (${sc.driver.toUpperCase()})`,
+        group: '已保存脚本',
+        action: () => handleOpenSavedScript(sc),
+      });
+    }
+
     return cmds;
   }, [
     activeConn,
@@ -933,8 +1156,10 @@ export const App: React.FC = () => {
     connectedIds,
     connections,
     handleChangePolarity,
+    handleOpenSavedScript,
     openOrFocusTab,
     openSqlTab,
+    savedScripts,
     trees,
   ]);
 
@@ -989,6 +1214,7 @@ export const App: React.FC = () => {
       data-env={activeConn?.env ?? 'dev'}
     >
       <div className="bio-aura" />
+      <div id="ferro-tooltip-layer" className="fixed inset-0 pointer-events-none z-[100]" />
       {activeConn?.env === 'prod' && <div className="prod-beacon-bar" />}
 
       <TopbarIsland
@@ -998,17 +1224,6 @@ export const App: React.FC = () => {
         hasAvailableUpdate={availableUpdate !== null}
         onChangePolarity={handleChangePolarity}
         onNewQuery={() => openSqlTab(activeConn)}
-        onOpenImportExport={() => {
-          if (!activeConn || !connectedIds.has(activeConn.id)) {
-            notify('请先连接一个关系型数据库再执行导入/导出', true);
-            return;
-          }
-          setTransferState({
-            open: true,
-            mode: 'export',
-            table: activeTab?.tableName,
-          });
-        }}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
         onOpenCommandPalette={() => setCmdOpen(true)}
         onOpenNewConnection={() => {
@@ -1017,7 +1232,7 @@ export const App: React.FC = () => {
         }}
       />
 
-      <div className="flex-1 min-h-0 flex gap-3">
+      <div className="flex-1 min-h-0 flex">
         <SidebarIsland
           connections={connections}
           activeConnId={activeConn?.id ?? null}
@@ -1027,6 +1242,11 @@ export const App: React.FC = () => {
           connectingId={connectingId}
           loadingDbKeys={loadingDbKeys}
           connRefreshEpoch={connRefreshEpoch}
+          width={sidebarWidth}
+          savedScripts={savedScripts}
+          onOpenSavedScript={handleOpenSavedScript}
+            onRenameSavedScript={handleRenameSavedScript}
+            onDeleteSavedScript={handleDeleteSavedScript}
           onConnect={(c) => connectAndOpen(c, true)}
           onOpenConnectionOverview={openConnectionOverview}
           onOpenDatabaseOverview={(conn, database, kindFilter = 'all') => {
@@ -1137,6 +1357,23 @@ export const App: React.FC = () => {
             openTransferModal('export', conn, database, tableName)
           }
         />
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="左右拖拽调整侧边栏宽度（双击重置）"
+          onMouseDown={startSidebarResize}
+          onDoubleClick={() => {
+            setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+            localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DEFAULT_SIDEBAR_WIDTH));
+          }}
+          className="w-3 shrink-0 cursor-col-resize flex items-center justify-center group select-none"
+        >
+          <span
+            className="w-0.5 h-12 rounded-full opacity-0 group-hover:opacity-100 transition-opacity"
+            style={{ background: 'var(--border-strong)' }}
+          />
+        </div>
 
         <main className="workspace-island flex-1 min-w-0 min-h-0 flex flex-col">
           {activeConn?.env === 'prod' && (
@@ -1261,20 +1498,16 @@ export const App: React.FC = () => {
                       connectingId={connectingId}
                       database={tab.database}
                       initialSql={tab.initialSql}
+                      scriptId={tab.scriptId}
+                      scriptName={tab.scriptName}
                       objectTree={trees[tabConn.id]}
                       polarity={polarity}
                       onChangeTarget={handleChangeSqlTabTarget}
                       onConnectConn={(c) => void connectAndOpen(c, false)}
                       onSqlChange={handleSqlDraftChange}
+                      onSavedScript={handleSqlScriptSaved}
+                      onDirtyChange={handleSqlTabDirtyChange}
                       onMetricsChange={updateTabMetrics}
-                      onOpenExportResult={(snapshot) =>
-                        setTransferState({
-                          open: true,
-                          mode: 'export',
-                          sql: snapshot.sql,
-                          resultSnapshot: snapshot,
-                        })
-                      }
                       onNotify={notify}
                     />
                   )}

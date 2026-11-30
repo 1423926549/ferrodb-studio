@@ -8,6 +8,7 @@ import {
   Download,
   Edit3,
   Eye,
+  FileCode2,
   FolderMinus,
   FolderOpen,
   KeyRound,
@@ -32,6 +33,7 @@ import type {
 } from '../types/ferro';
 import { api } from '../api/tauri';
 import { copyTextToClipboard } from '../utils/clipboard';
+import type { SavedSqlScript } from '../utils/savedSqlScripts';
 import { DriverBadge } from './DriverBadge';
 
 interface SidebarIslandProps {
@@ -43,6 +45,11 @@ interface SidebarIslandProps {
   connectingId: string | null;
   loadingDbKeys: Set<string>;
   connRefreshEpoch?: Record<string, number>;
+  width?: number;
+  savedScripts: SavedSqlScript[];
+  onOpenSavedScript: (script: SavedSqlScript) => void;
+  onRenameSavedScript: (id: string, nextName: string) => void;
+  onDeleteSavedScript: (id: string) => void;
   onConnect: (conn: ConnectionConfig) => void;
   onOpenConnectionOverview: (conn: ConnectionConfig) => void;
   onOpenDatabaseOverview: (
@@ -90,7 +97,8 @@ type ContextTarget =
       database: string;
       tableName: string;
       tableKind: 'table' | 'view';
-    };
+    }
+  | { kind: 'script'; script: SavedSqlScript };
 
 interface ContextMenuState {
   x: number;
@@ -117,6 +125,11 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   connectingId,
   loadingDbKeys,
   connRefreshEpoch,
+  width = 285,
+  savedScripts,
+  onOpenSavedScript,
+  onRenameSavedScript,
+  onDeleteSavedScript,
   onConnect,
   onOpenConnectionOverview,
   onOpenDatabaseOverview,
@@ -151,6 +164,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   const [loadingTableKeys, setLoadingTableKeys] = useState<Set<string>>(new Set());
   const [tableSchemaErrors, setTableSchemaErrors] = useState<Record<string, string>>({});
   const [selectedTreeTable, setSelectedTreeTable] = useState<string | null>(null);
+  const [scriptsExpanded, setScriptsExpanded] = useState(true);
+  const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
+  const [editingScriptName, setEditingScriptName] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   const prevConnectedRef = useRef<Set<string>>(new Set());
@@ -571,6 +587,31 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       return items;
     }
 
+    if (t.kind === 'script') {
+      return [
+        {
+          label: '打开脚本',
+          icon: <FileCode2 size={13} />,
+          onClick: () => onOpenSavedScript(t.script),
+        },
+        {
+          label: '重命名',
+          icon: <Edit3 size={13} />,
+          onClick: () => {
+            setEditingScriptId(t.script.id);
+            setEditingScriptName(t.script.name);
+          },
+        },
+        {
+          label: '删除脚本',
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => onDeleteSavedScript(t.script.id),
+        },
+      ];
+    }
+
     return [
       {
         label: t.tableKind === 'view' ? '打开视图' : '打开数据表',
@@ -679,9 +720,22 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     onOpenTableData,
     onOpenTableDesigner,
     onRenameTable,
+    onOpenSavedScript,
+    onDeleteSavedScript,
   ]);
 
   const hasFilter = filter.trim().length > 0;
+
+  const filteredSavedScripts = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return savedScripts;
+    return savedScripts.filter(
+      (sc) =>
+        sc.name.toLowerCase().includes(q) ||
+        sc.sql.toLowerCase().includes(q) ||
+        (sc.database ?? '').toLowerCase().includes(q),
+    );
+  }, [savedScripts, filter]);
 
   const renderTableOrViewNode = (
     conn: ConnectionConfig,
@@ -1015,18 +1069,23 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   };
 
   return (
-    <aside className="island-card w-[285px] shrink-0 flex flex-col min-h-0 overflow-hidden">
+    <aside
+      className="island-card shrink-0 flex flex-col min-h-0 overflow-hidden"
+      style={{ width: `${width}px` }}
+    >
       <div className="p-3 border-b space-y-2.5" style={{ borderColor: 'var(--border-color)' }}>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span
-            className="text-xs font-bold tracking-wider uppercase"
+            className="text-xs font-bold tracking-wider uppercase truncate"
             style={{ color: 'var(--text-secondary)' }}
           >
             连接与对象树
           </span>
-          <span className="mono-num text-xs" style={{ color: 'var(--text-muted)' }}>
-            {connections.length} 连接
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="mono-num text-xs" style={{ color: 'var(--text-muted)' }}>
+              {connections.length} 连接
+            </span>
+          </div>
         </div>
 
         <div className="relative">
@@ -1034,7 +1093,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="搜索连接、库、数据表..."
+            placeholder="搜索连接、库、表、脚本..."
             className="input-ferro w-full pl-8"
           />
           <Search
@@ -1049,9 +1108,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         className="flex-1 overflow-y-auto nice-scroll p-2.5 space-y-4"
         onScroll={() => ctxMenu && setCtxMenu(null)}
       >
-        {grouped.length === 0 && (
+        {grouped.length === 0 && filteredSavedScripts.length === 0 && (
           <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-            暂无匹配的连接或表对象
+            暂无匹配的连接、表或脚本
           </div>
         )}
 
@@ -1470,6 +1529,120 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
             })}
           </div>
         ))}
+
+        {/* Saved SQL Scripts Section */}
+        {(savedScripts.length > 0 || hasFilter) && (
+          <div className="space-y-1 pt-2 border-t" style={{ borderColor: 'var(--border-color)' }}>
+            <button
+              type="button"
+              onClick={() => setScriptsExpanded((v) => !v)}
+              className="w-full px-2 py-1 flex items-center justify-between text-xs font-bold uppercase tracking-wider cursor-pointer hover:opacity-85"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <span className="flex items-center gap-1">
+                {scriptsExpanded || hasFilter ? (
+                  <ChevronDown size={13} />
+                ) : (
+                  <ChevronRight size={13} />
+                )}
+                <span>已保存脚本</span>
+              </span>
+              <span className="mono-num font-normal">
+                {hasFilter
+                  ? `${filteredSavedScripts.length}/${savedScripts.length}`
+                  : savedScripts.length}
+              </span>
+            </button>
+
+            {(scriptsExpanded || hasFilter) && (
+              <div className="space-y-0.5">
+                {filteredSavedScripts.length === 0 ? (
+                  <div className="px-3 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    未找到匹配的脚本
+                  </div>
+                ) : (
+                  filteredSavedScripts.map((script) => {
+                    const isActiveScript =
+                      activeTab?.kind === 'sql' && activeTab.scriptId === script.id;
+                    const isRenaming = editingScriptId === script.id;
+                    const metaLabel = script.database
+                      ? `${script.driver.toUpperCase()} · ${script.database}`
+                      : script.driver.toUpperCase();
+                    return (
+                      <div
+                        key={script.id}
+                        data-ferro-ctx-target="true"
+                        onClick={() => {
+                          if (!isRenaming) onOpenSavedScript(script);
+                        }}
+                        onContextMenu={(e) =>
+                          openContextMenu(e, { kind: 'script', script })
+                        }
+                        title={`${script.name}（${metaLabel}，右键重命名或删除）\n${script.sql.slice(0, 120)}`}
+                        className="rounded-lg px-2 py-1.5 border transition cursor-pointer flex items-center justify-between gap-2 text-xs"
+                        style={{
+                          background: isActiveScript ? 'var(--accent-soft)' : 'transparent',
+                          borderColor: isActiveScript ? 'var(--border-strong)' : 'transparent',
+                          color: isActiveScript ? 'var(--accent)' : 'var(--text-primary)',
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <FileCode2
+                            size={13}
+                            className="shrink-0"
+                            style={{
+                              color: isActiveScript ? 'var(--accent)' : 'var(--text-secondary)',
+                            }}
+                          />
+                          {isRenaming ? (
+                            <input
+                              autoFocus
+                              type="text"
+                              value={editingScriptName}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setEditingScriptName(e.target.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter') {
+                                  const nextName = editingScriptName.trim();
+                                  if (nextName) onRenameSavedScript(script.id, nextName);
+                                  setEditingScriptId(null);
+                                } else if (e.key === 'Escape') {
+                                  setEditingScriptId(null);
+                                }
+                              }}
+                              onBlur={() => {
+                                const nextName = editingScriptName.trim();
+                                if (nextName && nextName !== script.name) {
+                                  onRenameSavedScript(script.id, nextName);
+                                }
+                                setEditingScriptId(null);
+                              }}
+                              className="input-ferro py-0.5 px-1.5 text-xs flex-1 min-w-0"
+                            />
+                          ) : (
+                            <span className="truncate font-medium">{script.name}</span>
+                          )}
+                        </div>
+                        {!isRenaming && (
+                          <span
+                            className="font-mono text-[10px] px-1 rounded shrink-0"
+                            style={{
+                              background: 'var(--surface-hover)',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            {script.driver.toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div

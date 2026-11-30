@@ -106,6 +106,19 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     }
   }, [open, editingConn]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving && !testing) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, saving, testing, onClose]);
+
   if (!open) return null;
 
   const handleEngineSelect = (nextDriver: DbDriver) => {

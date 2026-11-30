@@ -770,3 +770,14 @@ pub async fn cancel_transfer(
         Ok(false)
     }
 }
+
+#[tauri::command]
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+    crate::storage::write_file_atomic(std::path::Path::new(&path), content.as_bytes())
+        .map_err(|e| format!("写入文件失败: {e:#}"))
+}

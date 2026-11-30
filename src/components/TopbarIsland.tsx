@@ -1,13 +1,16 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  ArrowLeftRight,
   ArrowUpCircle,
   Lock,
+  Minus,
   Moon,
   Plus,
   Search,
+  Square,
   Sun,
   TerminalSquare,
+  X,
 } from 'lucide-react';
 import appIcon from '../assets/app-icon.png';
 import type { ConnectionConfig, ThemePolarity } from '../types/ferro';
@@ -20,11 +23,13 @@ interface TopbarIslandProps {
   hasAvailableUpdate?: boolean;
   onChangePolarity: (next: ThemePolarity) => void;
   onNewQuery: () => void;
-  onOpenImportExport: () => void;
   onOpenUpdateModal: () => void;
   onOpenCommandPalette: () => void;
   onOpenNewConnection: () => void;
 }
+
+const isTauriEnv = () =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export const TopbarIsland: React.FC<TopbarIslandProps> = ({
   activeConn,
@@ -33,28 +38,86 @@ export const TopbarIsland: React.FC<TopbarIslandProps> = ({
   hasAvailableUpdate = false,
   onChangePolarity,
   onNewQuery,
-  onOpenImportExport,
   onOpenUpdateModal,
   onOpenCommandPalette,
   onOpenNewConnection,
 }) => {
   const isConnected = activeConn ? connectedIds.has(activeConn.id) : false;
+  const [isMaximized, setIsMaximized] = useState(true);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const appWindow = getCurrentWindow();
+    let active = true;
+
+    appWindow
+      .isMaximized()
+      .then((max) => {
+        if (active) setIsMaximized(max);
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    appWindow
+      .onResized(() => {
+        appWindow
+          .isMaximized()
+          .then((max) => {
+            if (active) setIsMaximized(max);
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleMinimize = () => {
+    if (!isTauriEnv()) return;
+    getCurrentWindow().minimize().catch(() => {});
+  };
+
+  const handleToggleMaximize = async () => {
+    if (!isTauriEnv()) return;
+    const appWindow = getCurrentWindow();
+    try {
+      await appWindow.toggleMaximize();
+      setIsMaximized(await appWindow.isMaximized());
+    } catch {
+      // Ignore if window state cannot be queried
+    }
+  };
+
+  const handleClose = () => {
+    if (!isTauriEnv()) return;
+    getCurrentWindow().close().catch(() => {});
+  };
 
   return (
-    <header className="island-card px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+    <header
+      data-tauri-drag-region
+      className="island-card px-4 py-2 flex items-center justify-between gap-3 shrink-0 select-none"
+    >
       <div className="flex items-center gap-3 min-w-0">
-        <div className="flex items-center gap-2 shrink-0">
+        <div data-tauri-drag-region className="flex items-center gap-2 shrink-0">
           <img
             src={appIcon}
             alt="FerroDB Studio"
-            className="w-8 h-8 rounded-lg shrink-0 select-none"
+            className="w-8 h-8 rounded-lg shrink-0 select-none pointer-events-none"
             draggable={false}
           />
-          <div className="leading-tight">
-            <div className="text-sm font-bold tracking-tight">FerroDB Studio</div>
-            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              {polarity === 'dark' ? '深海流光 · Bioluminescent' : '悬浮岛屿 · Daylight'}
-            </div>
+          <div className="text-sm font-bold tracking-tight pointer-events-none">
+            FerroDB Studio
           </div>
         </div>
 
@@ -95,50 +158,23 @@ export const TopbarIsland: React.FC<TopbarIslandProps> = ({
         )}
       </div>
 
-      <div className="flex items-center gap-2 flex-wrap">
-        {/* Light / Dark Polarity Toggle (2 + 4 Unified Switch) */}
-        <div
-          className="inline-flex items-center p-0.5 rounded-xl border"
-          style={{ background: 'var(--surface-hover)', borderColor: 'var(--border-color)' }}
-          role="group"
-          aria-label="明暗主题切换"
+      {/* Flexible empty drag strip between left metadata and right actions */}
+      <div data-tauri-drag-region className="flex-1 self-stretch min-w-4" />
+
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => onChangePolarity(polarity === 'dark' ? 'light' : 'dark')}
+          className="btn-ferro px-2.5"
+          title={polarity === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+          aria-label={polarity === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
         >
-          <button
-            type="button"
-            onClick={() => onChangePolarity('light')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer transition"
-            style={{
-              background: polarity === 'light' ? 'var(--surface-elevated)' : 'transparent',
-              color: polarity === 'light' ? 'var(--text-primary)' : 'var(--text-muted)',
-              boxShadow: polarity === 'light' ? '0 2px 6px rgba(15,23,42,0.1)' : 'none',
-            }}
-          >
-            <Sun size={13} />
-            <span>浅色岛屿</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangePolarity('dark')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer transition"
-            style={{
-              background: polarity === 'dark' ? 'var(--surface-elevated)' : 'transparent',
-              color: polarity === 'dark' ? 'var(--text-primary)' : 'var(--text-muted)',
-              boxShadow: polarity === 'dark' ? '0 2px 10px rgba(0,0,0,0.4)' : 'none',
-            }}
-          >
-            <Moon size={13} />
-            <span>深海流光</span>
-          </button>
-        </div>
+          {polarity === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+        </button>
 
         <button type="button" onClick={onNewQuery} className="btn-ferro" title="新建 SQL 查询标签">
           <TerminalSquare size={14} />
           <span>新建查询</span>
-        </button>
-
-        <button type="button" onClick={onOpenImportExport} className="btn-ferro" title="数据导入与导出">
-          <ArrowLeftRight size={14} />
-          <span>导入/导出</span>
         </button>
 
         <button
@@ -175,6 +211,59 @@ export const TopbarIsland: React.FC<TopbarIslandProps> = ({
           <Plus size={14} />
           <span>新建连接</span>
         </button>
+
+        <div
+          className="w-px h-5 mx-0.5 shrink-0"
+          style={{ background: 'var(--border-color)' }}
+        />
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleMinimize}
+            className="win-ctrl-btn"
+            title="最小化"
+            aria-label="最小化"
+          >
+            <Minus size={14} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleMaximize()}
+            className="win-ctrl-btn"
+            title={isMaximized ? '向下还原' : '最大化'}
+            aria-label={isMaximized ? '向下还原' : '最大化'}
+          >
+            {isMaximized ? (
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="1.5" y="3.5" width="7" height="7" rx="1" />
+                <path d="M3.5 3.5V2.2C3.5 1.8 3.8 1.5 4.2 1.5H9.8C10.2 1.5 10.5 1.8 10.5 2.2V7.8C10.5 8.2 10.2 8.5 9.8 8.5H8.5" />
+              </svg>
+            ) : (
+              <Square size={12} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleClose}
+            className="win-ctrl-btn win-ctrl-close"
+            title="关闭（最小化到托盘）"
+            aria-label="关闭（最小化到托盘）"
+          >
+            <X size={14} />
+          </button>
+        </div>
       </div>
     </header>
   );

@@ -186,6 +186,8 @@ pub fn run() {
             commands::preview_csv_import,
             commands::import_data,
             commands::cancel_transfer,
+            commands::read_text_file,
+            commands::write_text_file,
             set_window_theme,
         ])
         .run(tauri::generate_context!())

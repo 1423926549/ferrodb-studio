@@ -111,9 +111,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, commands, 
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-20 p-4"
       style={{ background: 'rgba(5, 8, 16, 0.56)', backdropFilter: 'blur(6px)' }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) handleClose();
-      }}
     >
       <div
         className="island-card w-full max-w-xl overflow-hidden"
