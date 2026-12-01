@@ -87,12 +87,14 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
   const remainingRef = useRef<number>(item.isError ? 2800 : 1500);
   const startedAtRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   useEffect(() => {
     const scheduleDismiss = () => {
       startedAtRef.current = Date.now();
       timerRef.current = window.setTimeout(() => {
-        onDismiss(item.id);
+        onDismissRef.current(item.id);
       }, Math.max(300, remainingRef.current));
     };
 
@@ -103,7 +105,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
         timerRef.current = null;
       }
     };
-  }, [item.id, onDismiss]);
+  }, [item.id]);
 
   const handleMouseEnter = () => {
     if (timerRef.current === null) return;
@@ -117,7 +119,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
     if (timerRef.current !== null) return;
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
-      onDismiss(item.id);
+      onDismissRef.current(item.id);
     }, Math.max(300, remainingRef.current));
   };
 
@@ -182,6 +184,15 @@ const ToastCard: React.FC<ToastCardProps> = ({ item, onDismiss }) => {
           >
             {item.msg}
           </div>
+          <button
+            type="button"
+            onClick={() => onDismissRef.current(item.id)}
+            className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer transition shrink-0 opacity-60 hover:opacity-100"
+            style={{ color: 'var(--text-muted)' }}
+            title="关闭"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
     </div>

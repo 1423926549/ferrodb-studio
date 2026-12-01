@@ -479,6 +479,12 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     }
   }, [buildMutationsAndPreview, conn.env, executeCommit, onRequestProdConfirm, onShowSqlPreview]);
 
+  const handleRequestCommitRef = useRef(handleRequestCommit);
+  handleRequestCommitRef.current = handleRequestCommit;
+  const triggerPreviewPending = useCallback(() => {
+    handleRequestCommitRef.current();
+  }, []);
+
   useEffect(() => {
     const total = result?.totalCount ?? result?.rows.length ?? 0;
     onMetricsChange(tabId, {
@@ -486,9 +492,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       latencyMs: result?.executionMs ?? 0,
       statusText: `${tableName} · 第 ${page} 页`,
       pendingCount,
-      onPreviewPending: pendingCount > 0 ? handleRequestCommit : undefined,
+      onPreviewPending: pendingCount > 0 ? triggerPreviewPending : undefined,
     });
-  }, [tabId, result, tableName, page, pendingCount, handleRequestCommit, onMetricsChange]);
+  }, [tabId, result, tableName, page, pendingCount, triggerPreviewPending, onMetricsChange]);
 
   const handleSort = (colName: string) => {
     if (sortCol !== colName) {

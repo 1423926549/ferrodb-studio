@@ -159,6 +159,40 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleDismissToast = useCallback((id: string) => {
+    setActiveToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleDismissAllToasts = useCallback(() => {
+    setActiveToasts([]);
+  }, []);
+
+  const handleCloseHistory = useCallback(() => {
+    setHistoryOpen(false);
+  }, []);
+
+  const handleRemoveHistoryItem = useCallback((id: string) => {
+    setNotificationHistory((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    setNotificationHistory([]);
+  }, []);
+
+  const handleRequestProdConfirm = useCallback(
+    (sqlPreview: string, onConfirm: () => Promise<void>) => {
+      setConfirmState({ open: true, isProd: true, sql: sqlPreview, onConfirm });
+    },
+    [],
+  );
+
+  const handleShowSqlPreview = useCallback(
+    (sqlPreview: string, onConfirm: () => Promise<void>) => {
+      setConfirmState({ open: true, isProd: false, sql: sqlPreview, onConfirm });
+    },
+    [],
+  );
+
   const unreadErrorCount = useMemo(
     () => notificationHistory.filter((n) => n.isError && !n.read).length,
     [notificationHistory],
@@ -1558,12 +1592,8 @@ export const App: React.FC = () => {
                           tableName: tab.tableName,
                         })
                       }
-                      onRequestProdConfirm={(sqlPreview, onConfirm) =>
-                        setConfirmState({ open: true, isProd: true, sql: sqlPreview, onConfirm })
-                      }
-                      onShowSqlPreview={(sqlPreview, onConfirm) =>
-                        setConfirmState({ open: true, isProd: false, sql: sqlPreview, onConfirm })
-                      }
+                      onRequestProdConfirm={handleRequestProdConfirm}
+                      onShowSqlPreview={handleShowSqlPreview}
                       onNotify={notify}
                       footerExtra={notificationBellNode}
                     />
@@ -2057,15 +2087,11 @@ export const App: React.FC = () => {
         activeToasts={activeToasts}
         history={notificationHistory}
         historyOpen={historyOpen}
-        onDismissToast={(id) =>
-          setActiveToasts((prev) => prev.filter((item) => item.id !== id))
-        }
-        onDismissAllToasts={() => setActiveToasts([])}
-        onCloseHistory={() => setHistoryOpen(false)}
-        onRemoveHistoryItem={(id) =>
-          setNotificationHistory((prev) => prev.filter((item) => item.id !== id))
-        }
-        onClearHistory={() => setNotificationHistory([])}
+        onDismissToast={handleDismissToast}
+        onDismissAllToasts={handleDismissAllToasts}
+        onCloseHistory={handleCloseHistory}
+        onRemoveHistoryItem={handleRemoveHistoryItem}
+        onClearHistory={handleClearHistory}
       />
     </div>
   );
