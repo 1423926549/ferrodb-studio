@@ -17,6 +17,7 @@ import {
   type NotificationItem,
 } from './components/NotificationCenter';
 import { RedisBrowserView } from './components/RedisBrowserView';
+import { MongoBrowserView } from './components/MongoBrowserView';
 import { RenameTableModal } from './components/RenameTableModal';
 import { SidebarIsland } from './components/SidebarIsland';
 import { SqlWorkbenchView } from './components/SqlWorkbenchView';
@@ -96,6 +97,12 @@ export const App: React.FC = () => {
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [editingConn, setEditingConn] = useState<ConnectionConfig | null>(null);
   const [createDbConn, setCreateDbConn] = useState<ConnectionConfig | null>(null);
+  const [createCollectionTarget, setCreateCollectionTarget] = useState<{
+    conn: ConnectionConfig;
+    database: string;
+  } | null>(null);
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [creatingCollection, setCreatingCollection] = useState(false);
   const [renameTableTarget, setRenameTableTarget] = useState<{
     conn: ConnectionConfig;
     database?: string;
@@ -654,7 +661,7 @@ export const App: React.FC = () => {
   handleLoadDatabaseTablesRef.current = handleLoadDatabaseTables;
 
   const sqlConnections = useMemo(
-    () => connections.filter((c) => c.driver !== 'redis'),
+    () => connections.filter((c) => c.driver !== 'redis' && c.driver !== 'mongodb'),
     [connections],
   );
 
@@ -782,6 +789,40 @@ export const App: React.FC = () => {
       tableName: string,
       tableKind: 'table' | 'view',
     ) => {
+      if (conn.driver === 'mongodb') {
+        const sql = `db.getCollection("${tableName}").drop();`;
+        setConfirmState({
+          open: true,
+          isProd: conn.env === 'prod',
+          danger: true,
+          sql,
+          title: `删除集合 "${tableName}"`,
+          requiredWord: tableName,
+          confirmPrompt: `请输入集合名 "${tableName}" 确认永久删除（不可恢复）：`,
+          confirmLabel: '删除集合',
+          onConfirm: async () => {
+            try {
+              await api.mongoDropCollection({
+                connectionId: conn.id,
+                database,
+                collection: tableName,
+              });
+              closeTabsMatching(
+                (t) =>
+                  t.connectionId === conn.id &&
+                  t.database === database &&
+                  t.tableName === tableName,
+              );
+              await handleLoadDatabaseTables(conn.id, database, true);
+              notify(`已删除集合 "${tableName}"`);
+            } catch (err) {
+              notify(`删除集合失败: ${String(err)}`, true);
+            }
+          },
+        });
+        return;
+      }
+
       const sql = buildDropTableSql(conn.driver, database, tableName, tableKind);
       const kindLabel = tableKind === 'view' ? '视图' : '数据表';
       setConfirmState({
@@ -878,6 +919,18 @@ export const App: React.FC = () => {
         });
         return;
       }
+      if (conn.driver === 'mongodb') {
+        const dbName = database ?? trees[conn.id]?.databases?.[0]?.name ?? 'admin';
+        openOrFocusTab({
+          id: `mongo-console:${conn.id}:${dbName}`,
+          kind: 'mongo',
+          title: `${conn.name} · ${dbName} 终端`,
+          connectionId: conn.id,
+          driver: 'mongodb',
+          database: dbName,
+        });
+        return;
+      }
       const id = `sql:${conn.id}:${Date.now()}`;
       const db = database ?? trees[conn.id]?.databases?.[0]?.name;
       openOrFocusTab({
@@ -905,7 +958,9 @@ export const App: React.FC = () => {
         (script.connectionId
           ? sqlConnections.find((c) => c.id === script.connectionId)
           : undefined) ??
-        (activeConn && activeConn.driver !== 'redis' ? activeConn : undefined) ??
+        (activeConn && activeConn.driver !== 'redis' && activeConn.driver !== 'mongodb'
+          ? activeConn
+          : undefined) ??
         sqlConnections.find((c) => c.driver === script.driver) ??
         sqlConnections[0];
       if (!targetConn) {
@@ -1062,7 +1117,7 @@ export const App: React.FC = () => {
       },
       {
         id: 'new-conn',
-        label: '新建数据库连接 (MySQL / PostgreSQL / SQLite / Redis / MSSQL)',
+        label: '新建数据库连接 (MySQL / PostgreSQL / SQLite / Redis / MSSQL / Oracle / MongoDB)',
         group: '连接',
         action: () => {
           setEditingConn(null);
@@ -1305,6 +1360,18 @@ export const App: React.FC = () => {
           onDeleteConnection={handleDeleteConnection}
           onOpenTableData={(conn, database, tableName) => {
             setActiveConnId(conn.id);
+            if (conn.driver === 'mongodb') {
+              openOrFocusTab({
+                id: `mongo:${conn.id}:${database}:${tableName}`,
+                kind: 'mongo',
+                title: tableName,
+                connectionId: conn.id,
+                driver: 'mongodb',
+                database,
+                tableName,
+              });
+              return;
+            }
             openOrFocusTab({
               id: `data:${conn.id}:${database}:${tableName}`,
               kind: 'data',
@@ -1332,6 +1399,11 @@ export const App: React.FC = () => {
           }
           onNewTable={(conn, database) => {
             setActiveConnId(conn.id);
+            if (conn.driver === 'mongodb') {
+              setNewCollectionName('');
+              setCreateCollectionTarget({ conn, database });
+              return;
+            }
             openOrFocusTab({
               id: `newtable:${conn.id}:${database}:${Date.now()}`,
               kind: 'designer',
@@ -1429,7 +1501,7 @@ export const App: React.FC = () => {
               <div className="space-y-1">
                 <h2 className="text-base font-bold">欢迎使用 FerroDB Studio</h2>
                 <p className="text-xs max-w-md" style={{ color: 'var(--text-muted)' }}>
-                  从左侧选择已保存的连接与数据表，或新建 MySQL / PostgreSQL / SQLite / Redis / SQL Server 连接开始工作。
+                  从左侧选择已保存的连接与数据表，或新建 MySQL / PostgreSQL / SQLite / Redis / SQL Server / Oracle / MongoDB 连接开始工作。
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1625,7 +1697,19 @@ export const App: React.FC = () => {
                       onRefreshTables={() =>
                         void handleLoadDatabaseTables(tabConn.id, tab.database!, true)
                       }
-                      onOpenTableData={(tableName) =>
+                      onOpenTableData={(tableName) => {
+                        if (tabConn.driver === 'mongodb') {
+                          openOrFocusTab({
+                            id: `mongo:${tabConn.id}:${tab.database}:${tableName}`,
+                            kind: 'mongo',
+                            title: tableName,
+                            connectionId: tabConn.id,
+                            driver: 'mongodb',
+                            database: tab.database,
+                            tableName,
+                          });
+                          return;
+                        }
                         openOrFocusTab({
                           id: `data:${tabConn.id}:${tab.database}:${tableName}`,
                           kind: 'data',
@@ -1634,8 +1718,8 @@ export const App: React.FC = () => {
                           driver: tabConn.driver,
                           database: tab.database,
                           tableName,
-                        })
-                      }
+                        });
+                      }}
                       onOpenTableDesigner={(tableName) =>
                         openOrFocusTab({
                           id: `designer:${tabConn.id}:${tab.database}:${tableName}`,
@@ -1654,7 +1738,12 @@ export const App: React.FC = () => {
                           tableName,
                         })
                       }
-                      onNewTable={() =>
+                      onNewTable={() => {
+                        if (tabConn.driver === 'mongodb') {
+                          setNewCollectionName('');
+                          setCreateCollectionTarget({ conn: tabConn, database: tab.database! });
+                          return;
+                        }
                         openOrFocusTab({
                           id: `newtable:${tabConn.id}:${tab.database}:${Date.now()}`,
                           kind: 'designer',
@@ -1664,8 +1753,8 @@ export const App: React.FC = () => {
                           database: tab.database,
                           tableName: 'new_table',
                           isNewTable: true,
-                        })
-                      }
+                        });
+                      }}
                       onDropTable={(tableName, tableKind) =>
                         handleDropTable(tabConn, tab.database!, tableName, tableKind)
                       }
@@ -1695,6 +1784,17 @@ export const App: React.FC = () => {
                       tabId={tab.id}
                       conn={tabConn}
                       database={tab.database}
+                      onMetricsChange={updateTabMetrics}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {tab.kind === 'mongo' && tab.database && (
+                    <MongoBrowserView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      collection={tab.tableName}
                       onMetricsChange={updateTabMetrics}
                       onNotify={notify}
                     />
@@ -1732,6 +1832,8 @@ export const App: React.FC = () => {
               if (t.kind === 'conn-overview') title = saved.name;
               else if (t.kind === 'sql') title = `查询 · ${saved.name}`;
               else if (t.kind === 'redis') title = `${saved.name} · ${t.database ?? 'db0'}`;
+              else if (t.kind === 'mongo' && !t.tableName)
+                title = `${saved.name} · ${t.database ?? 'admin'} 终端`;
               return { ...t, driver: saved.driver, title };
             });
           });
@@ -1800,6 +1902,90 @@ export const App: React.FC = () => {
           notify(`已创建数据库 "${dbName}"`);
         }}
       />
+
+      {createCollectionTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div
+            className="w-full max-w-md rounded-2xl border overflow-hidden shadow-2xl"
+            style={{ background: 'var(--surface-elevated)', borderColor: 'var(--border-strong)' }}
+          >
+            <div
+              className="px-4 py-3 border-b flex items-center gap-2 text-sm font-semibold"
+              style={{ borderColor: 'var(--border-color)' }}
+            >
+              <Database size={15} style={{ color: 'var(--accent)' }} />
+              <span>新建集合 · {createCollectionTarget.database}</span>
+            </div>
+            <div className="p-4 space-y-2">
+              <label className="block space-y-1 text-xs">
+                <span style={{ color: 'var(--text-secondary)' }}>集合名称</span>
+                <input
+                  type="text"
+                  autoFocus
+                  value={newCollectionName}
+                  onChange={(e) => setNewCollectionName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && !creatingCollection) {
+                      setCreateCollectionTarget(null);
+                    }
+                  }}
+                  placeholder="例如 users 或 order_events"
+                  className="input-ferro w-full font-mono"
+                />
+              </label>
+            </div>
+            <div
+              className="px-4 py-2.5 border-t flex items-center justify-end gap-2"
+              style={{ borderColor: 'var(--border-color)' }}
+            >
+              <button
+                type="button"
+                disabled={creatingCollection}
+                onClick={() => setCreateCollectionTarget(null)}
+                className="btn-ferro text-xs px-3 py-1.5"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={creatingCollection || !newCollectionName.trim()}
+                onClick={async () => {
+                  const colName = newCollectionName.trim();
+                  if (!colName || !createCollectionTarget) return;
+                  const { conn, database } = createCollectionTarget;
+                  setCreatingCollection(true);
+                  try {
+                    await api.mongoCreateCollection({
+                      connectionId: conn.id,
+                      database,
+                      collection: colName,
+                    });
+                    await handleLoadDatabaseTables(conn.id, database, true);
+                    setCreateCollectionTarget(null);
+                    openOrFocusTab({
+                      id: `mongo:${conn.id}:${database}:${colName}`,
+                      kind: 'mongo',
+                      title: colName,
+                      connectionId: conn.id,
+                      driver: 'mongodb',
+                      database,
+                      tableName: colName,
+                    });
+                    notify(`已创建集合 "${database}.${colName}"`);
+                  } catch (err) {
+                    notify(`创建集合失败: ${String(err)}`, true);
+                  } finally {
+                    setCreatingCollection(false);
+                  }
+                }}
+                className="btn-ferro btn-ferro-accent text-xs px-3 py-1.5"
+              >
+                {creatingCollection ? '创建中...' : '创建集合'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <RenameTableModal
         open={renameTableTarget !== null}

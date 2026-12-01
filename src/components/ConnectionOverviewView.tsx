@@ -89,7 +89,7 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
             </button>
           )}
 
-          {conn.driver !== 'redis' && (
+          {conn.driver !== 'redis' && conn.driver !== 'mongodb' && (
             <button type="button" onClick={() => onNewQuery(databases[0]?.name)} className="btn-ferro">
               <TerminalSquare size={13} />
               <span>新建查询</span>
@@ -119,9 +119,13 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
               const subtitle =
                 conn.driver === 'redis'
                   ? 'Redis 键值空间 · 点击浏览 Key 与命令行'
-                  : db.tablesLoaded === false
-                    ? '点击打开数据表清单'
-                    : `${db.tables.length} 张数据表/视图`;
+                  : conn.driver === 'mongodb'
+                    ? db.tablesLoaded === false
+                      ? 'MongoDB 数据库 · 点击浏览集合与命令行'
+                      : `${db.tables.length} 个集合`
+                    : db.tablesLoaded === false
+                      ? '点击打开数据表清单'
+                      : `${db.tables.length} 张数据表/视图`;
 
               return (
                 <div
@@ -155,10 +159,14 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
                     style={{ borderColor: 'var(--border-color)' }}
                   >
                     <span className="font-semibold" style={{ color: 'var(--accent)' }}>
-                      {conn.driver === 'redis' ? '打开键值库 →' : '查看所有表 →'}
+                      {conn.driver === 'redis'
+                        ? '打开键值库 →'
+                        : conn.driver === 'mongodb'
+                          ? '浏览集合 →'
+                          : '查看所有表 →'}
                     </span>
 
-                    {conn.driver !== 'redis' && (
+                    {conn.driver !== 'redis' && conn.driver !== 'mongodb' && (
                       <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"

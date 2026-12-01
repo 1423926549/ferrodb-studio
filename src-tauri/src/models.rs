@@ -9,6 +9,8 @@ pub enum DbDriver {
     Postgres,
     Redis,
     Mssql,
+    Oracle,
+    Mongodb,
 }
 
 impl DbDriver {
@@ -19,6 +21,8 @@ impl DbDriver {
             DbDriver::Postgres => "postgres",
             DbDriver::Redis => "redis",
             DbDriver::Mssql => "mssql",
+            DbDriver::Oracle => "oracle",
+            DbDriver::Mongodb => "mongodb",
         }
     }
 }
@@ -448,4 +452,86 @@ pub struct ImportResult {
     pub rows_imported: usize,
     pub execution_ms: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoFindRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
+    #[serde(default)]
+    pub filter_json: Option<String>,
+    #[serde(default)]
+    pub sort_json: Option<String>,
+    pub page: usize,
+    pub page_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoFindResult {
+    pub documents: Vec<Value>,
+    pub total_count: u64,
+    pub execution_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoInsertRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
+    pub document: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoUpdateRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
+    pub document_id: Value,
+    pub document: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoDeleteRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
+    pub document_id: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoCommandRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub command_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoCommandResult {
+    pub output: Value,
+    pub execution_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoIndexInfo {
+    pub name: String,
+    pub key: Value,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoCollectionRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
 }

@@ -1,6 +1,8 @@
 use crate::ddl::{generate_alter_ddl, generate_create_table_sql};
+use crate::drivers::mongodb_driver::MongoDriver;
 use crate::drivers::mssql::MssqlDriver;
 use crate::drivers::mysql::MysqlDriver;
+use crate::drivers::oracle::OracleDriver;
 use crate::drivers::postgres::PostgresDriver;
 use crate::drivers::redis_driver::RedisDriver;
 use crate::drivers::sqlite::SqliteDriver;
@@ -8,9 +10,12 @@ use crate::drivers::{QueryCancelContext, SqlDatabaseDriver};
 use crate::models::{
     ApplyDdlRequest, BatchMutationRequest, CancelQueryResult, ConnectionConfig, ConnectionInput,
     CsvPreviewRequest, CsvPreviewResult, DbDriver, DdlPreviewRequest, ExecuteSqlRequest,
-    ExportRequest, ExportResult, ExportResultSetRequest, ImportRequest, ImportResult, ObjectTree,
-    PageQueryRequest, QueryHistoryEntry, QueryResult, RedisCommandResult, RedisKeyDetail,
-    RedisSaveKeyRequest, RedisScanPage, TableObject, TableSchema, TestConnectionResult,
+    ExportRequest, ExportResult, ExportResultSetRequest, ImportRequest, ImportResult,
+    MongoCollectionRequest, MongoCommandRequest, MongoCommandResult, MongoDeleteRequest,
+    MongoFindRequest, MongoFindResult, MongoIndexInfo, MongoInsertRequest, MongoUpdateRequest,
+    ObjectTree, PageQueryRequest, QueryHistoryEntry, QueryResult, RedisCommandResult,
+    RedisKeyDetail, RedisSaveKeyRequest, RedisScanPage, TableObject, TableSchema,
+    TestConnectionResult,
 };
 use crate::ssh_tunnel::ActiveTunnel;
 use crate::storage::AppStorage;
@@ -31,6 +36,7 @@ use uuid::Uuid;
 pub enum DriverHandle {
     Sql(Arc<dyn SqlDatabaseDriver>),
     Redis(Arc<RedisDriver>),
+    Mongo(Arc<MongoDriver>),
 }
 
 pub struct ActiveSession {
@@ -74,6 +80,8 @@ async fn establish_driver(
                 DbDriver::Postgres => 5432,
                 DbDriver::Redis => 6379,
                 DbDriver::Mssql => 1433,
+                DbDriver::Oracle => 1521,
+                DbDriver::Mongodb => 27017,
                 DbDriver::Sqlite => 0,
             };
             let remote_port = cfg.port.unwrap_or(default_port);
@@ -98,9 +106,15 @@ async fn establish_driver(
         DbDriver::Mssql => MssqlDriver::connect(cfg, t_port)
             .await
             .map(|d| DriverHandle::Sql(Arc::new(d))),
+        DbDriver::Oracle => OracleDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Sql(Arc::new(d))),
         DbDriver::Redis => RedisDriver::connect(cfg, t_port)
             .await
             .map(|d| DriverHandle::Redis(Arc::new(d))),
+        DbDriver::Mongodb => MongoDriver::connect(cfg, t_port)
+            .await
+            .map(|d| DriverHandle::Mongo(Arc::new(d))),
         DbDriver::Sqlite => unreachable!(),
     };
 
@@ -123,6 +137,7 @@ async fn get_sql_driver(state: &AppState, conn_id: &str) -> Result<Arc<dyn SqlDa
     match &sess.handle {
         DriverHandle::Sql(d) => Ok(d.clone()),
         DriverHandle::Redis(_) => Err("Redis 连接不支持关系型 SQL 操作".to_string()),
+        DriverHandle::Mongo(_) => Err("MongoDB 连接不支持关系型 SQL 操作".to_string()),
     }
 }
 
@@ -133,7 +148,18 @@ async fn get_redis_driver(state: &AppState, conn_id: &str) -> Result<Arc<RedisDr
         .ok_or_else(|| "Redis 连接尚未建立会话，请先点击连接".to_string())?;
     match &sess.handle {
         DriverHandle::Redis(d) => Ok(d.clone()),
-        DriverHandle::Sql(_) => Err("当前连接不是 Redis 引擎".to_string()),
+        _ => Err("当前连接不是 Redis 引擎".to_string()),
+    }
+}
+
+async fn get_mongo_driver(state: &AppState, conn_id: &str) -> Result<Arc<MongoDriver>, String> {
+    let sessions = state.sessions.read().await;
+    let sess = sessions
+        .get(conn_id)
+        .ok_or_else(|| "MongoDB 连接尚未建立会话，请先点击连接".to_string())?;
+    match &sess.handle {
+        DriverHandle::Mongo(d) => Ok(d.clone()),
+        _ => Err("当前连接不是 MongoDB 引擎".to_string()),
     }
 }
 
@@ -198,6 +224,7 @@ pub async fn test_connection(
             let ver_res = match &handle {
                 DriverHandle::Sql(d) => d.test_ping().await,
                 DriverHandle::Redis(r) => r.test_ping().await,
+                DriverHandle::Mongo(m) => m.test_ping().await,
             };
             if let DriverHandle::Sql(d) = handle {
                 d.close().await;
@@ -267,6 +294,10 @@ pub async fn connect_session(
             .list_databases(&connection_id)
             .await
             .map_err(|e| format!("{e:#}"))?,
+        DriverHandle::Mongo(d) => d
+            .list_object_tree(&connection_id)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
     };
 
     let mut sessions = state.sessions.write().await;
@@ -315,6 +346,10 @@ pub async fn list_object_tree(
                 .list_databases(&connection_id)
                 .await
                 .map_err(|e| format!("{e:#}")),
+            DriverHandle::Mongo(d) => d
+                .list_object_tree(&connection_id)
+                .await
+                .map_err(|e| format!("{e:#}")),
         };
     }
     drop(sessions);
@@ -327,10 +362,28 @@ pub async fn list_database_tables(
     connection_id: String,
     database: String,
 ) -> Result<Vec<TableObject>, String> {
-    let drv = get_sql_driver(&state, &connection_id).await?;
-    drv.list_database_tables(&database)
-        .await
-        .map_err(|e| format!("{e:#}"))
+    let handle = {
+        let sessions = state.sessions.read().await;
+        let sess = sessions
+            .get(&connection_id)
+            .ok_or_else(|| "当前连接尚未建立会话，请先点击连接".to_string())?;
+        match &sess.handle {
+            DriverHandle::Sql(d) => DriverHandle::Sql(d.clone()),
+            DriverHandle::Redis(d) => DriverHandle::Redis(d.clone()),
+            DriverHandle::Mongo(d) => DriverHandle::Mongo(d.clone()),
+        }
+    };
+    match handle {
+        DriverHandle::Sql(d) => d
+            .list_database_tables(&database)
+            .await
+            .map_err(|e| format!("{e:#}")),
+        DriverHandle::Mongo(d) => d
+            .list_collections(&database)
+            .await
+            .map_err(|e| format!("{e:#}")),
+        DriverHandle::Redis(_) => Ok(Vec::new()),
+    }
 }
 
 #[tauri::command]
@@ -664,6 +717,103 @@ pub async fn redis_exec_command(
 ) -> Result<RedisCommandResult, String> {
     let drv = get_redis_driver(&state, &connection_id).await?;
     drv.exec_command(&command, db)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_find_documents(
+    state: State<'_, AppState>,
+    req: MongoFindRequest,
+) -> Result<MongoFindResult, String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.find_documents(
+        &req.database,
+        &req.collection,
+        req.filter_json.as_deref(),
+        req.sort_json.as_deref(),
+        req.page,
+        req.page_size,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_insert_document(
+    state: State<'_, AppState>,
+    req: MongoInsertRequest,
+) -> Result<serde_json::Value, String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.insert_document(&req.database, &req.collection, req.document)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_update_document(
+    state: State<'_, AppState>,
+    req: MongoUpdateRequest,
+) -> Result<u64, String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.update_document(&req.database, &req.collection, req.document_id, req.document)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_delete_document(
+    state: State<'_, AppState>,
+    req: MongoDeleteRequest,
+) -> Result<u64, String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.delete_document(&req.database, &req.collection, req.document_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_list_indexes(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> Result<Vec<MongoIndexInfo>, String> {
+    let drv = get_mongo_driver(&state, &connection_id).await?;
+    drv.list_indexes(&database, &collection)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_run_command(
+    state: State<'_, AppState>,
+    req: MongoCommandRequest,
+) -> Result<MongoCommandResult, String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.run_command(&req.database, &req.command_json)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_create_collection(
+    state: State<'_, AppState>,
+    req: MongoCollectionRequest,
+) -> Result<(), String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.create_collection(&req.database, &req.collection)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn mongo_drop_collection(
+    state: State<'_, AppState>,
+    req: MongoCollectionRequest,
+) -> Result<(), String> {
+    let drv = get_mongo_driver(&state, &req.connection_id).await?;
+    drv.drop_collection(&req.database, &req.collection)
         .await
         .map_err(|e| format!("{e:#}"))
 }

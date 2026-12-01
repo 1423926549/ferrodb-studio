@@ -41,6 +41,23 @@ pub fn quote_table_name(driver: DbDriver, database: Option<&str>, table_name: &s
                 quote_ident(DbDriver::Mysql, table_name)
             }
         }
+        DbDriver::Oracle => {
+            if table_name.contains('.') {
+                table_name
+                    .split('.')
+                    .map(|part| quote_ident(DbDriver::Oracle, part))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            } else if let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) {
+                format!(
+                    "{}.{}",
+                    quote_ident(DbDriver::Oracle, db),
+                    quote_ident(DbDriver::Oracle, table_name)
+                )
+            } else {
+                quote_ident(DbDriver::Oracle, table_name)
+            }
+        }
         _ => quote_ident(driver, table_name),
     }
 }
@@ -152,7 +169,7 @@ pub fn generate_column_comment_sql(
                 (None, None) => None,
             }
         }
-        DbDriver::Postgres => {
+        DbDriver::Postgres | DbDriver::Oracle => {
             let qtable = if let Some((schema, tbl)) = table_name.split_once('.') {
                 format!("{}.{}", quote_ident(driver, schema), quote_ident(driver, tbl))
             } else {
@@ -164,7 +181,11 @@ pub fn generate_column_comment_sql(
                     "COMMENT ON COLUMN {qtable}.{qcol} IS '{}';",
                     escape_sql_literal(v)
                 )),
-                (Some(_), None) => Some(format!("COMMENT ON COLUMN {qtable}.{qcol} IS NULL;")),
+                (Some(_), None) => Some(if driver == DbDriver::Oracle {
+                    format!("COMMENT ON COLUMN {qtable}.{qcol} IS '';")
+                } else {
+                    format!("COMMENT ON COLUMN {qtable}.{qcol} IS NULL;")
+                }),
                 (None, None) => None,
             }
         }
@@ -220,7 +241,7 @@ pub fn generate_create_table_sql(
         stmts.push(generate_create_index_sql(driver, table_name, idx));
     }
 
-    if matches!(driver, DbDriver::Mssql | DbDriver::Postgres) {
+    if matches!(driver, DbDriver::Mssql | DbDriver::Postgres | DbDriver::Oracle) {
         for col in columns {
             if let Some(comment) = normalize_comment(&col.comment) {
                 if let Some(sql) =
@@ -263,12 +284,13 @@ pub fn generate_alter_ddl(
     let orig_names: HashSet<&str> = original_cols.iter().map(|c| c.name.as_str()).collect();
     let desired_names: HashSet<&str> = desired_cols.iter().map(|c| c.name.as_str()).collect();
 
+    let qtable = quote_table_name(driver, None, table_name);
+
     // Dropped columns
     for old_col in original_cols {
         if !desired_names.contains(old_col.name.as_str()) {
             stmts.push(format!(
-                "ALTER TABLE {} DROP COLUMN {};",
-                quote_ident(driver, table_name),
+                "ALTER TABLE {qtable} DROP COLUMN {};",
                 quote_ident(driver, &old_col.name)
             ));
         }
@@ -277,13 +299,16 @@ pub fn generate_alter_ddl(
     // Added columns
     for new_col in desired_cols {
         if !orig_names.contains(new_col.name.as_str()) {
-            let add_kw = if driver == DbDriver::Mssql { "ADD" } else { "ADD COLUMN" };
+            let add_kw = if matches!(driver, DbDriver::Mssql | DbDriver::Oracle) {
+                "ADD"
+            } else {
+                "ADD COLUMN"
+            };
             stmts.push(format!(
-                "ALTER TABLE {} {add_kw} {};",
-                quote_ident(driver, table_name),
+                "ALTER TABLE {qtable} {add_kw} {};",
                 format_col_def(driver, new_col, false)
             ));
-            if matches!(driver, DbDriver::Mssql | DbDriver::Postgres) {
+            if matches!(driver, DbDriver::Mssql | DbDriver::Postgres | DbDriver::Oracle) {
                 if let Some(comment) = normalize_comment(&new_col.comment) {
                     if let Some(sql) = generate_column_comment_sql(
                         driver,
@@ -314,8 +339,7 @@ pub fn generate_alter_ddl(
                 DbDriver::Mysql => {
                     if struct_changed || comment_changed {
                         stmts.push(format!(
-                            "ALTER TABLE {} MODIFY COLUMN {};",
-                            quote_ident(driver, table_name),
+                            "ALTER TABLE {qtable} MODIFY COLUMN {};",
                             format_col_def(driver, new_col, false)
                         ));
                     }
@@ -332,14 +356,12 @@ pub fn generate_alter_ddl(
                             new_col.data_type.clone()
                         };
                         stmts.push(format!(
-                            "ALTER TABLE {} ALTER COLUMN {} TYPE {dt};",
-                            quote_ident(driver, table_name),
+                            "ALTER TABLE {qtable} ALTER COLUMN {} TYPE {dt};",
                             quote_ident(driver, &new_col.name)
                         ));
                         let null_act = if new_col.nullable { "DROP NOT NULL" } else { "SET NOT NULL" };
                         stmts.push(format!(
-                            "ALTER TABLE {} ALTER COLUMN {} {null_act};",
-                            quote_ident(driver, table_name),
+                            "ALTER TABLE {qtable} ALTER COLUMN {} {null_act};",
                             quote_ident(driver, &new_col.name)
                         ));
                     }
@@ -358,8 +380,26 @@ pub fn generate_alter_ddl(
                 DbDriver::Mssql => {
                     if struct_changed {
                         stmts.push(format!(
-                            "ALTER TABLE {} ALTER COLUMN {};",
-                            quote_ident(driver, table_name),
+                            "ALTER TABLE {qtable} ALTER COLUMN {};",
+                            format_col_def(driver, new_col, false)
+                        ));
+                    }
+                    if comment_changed {
+                        if let Some(sql) = generate_column_comment_sql(
+                            driver,
+                            table_name,
+                            &new_col.name,
+                            old_comment,
+                            new_comment,
+                        ) {
+                            stmts.push(sql);
+                        }
+                    }
+                }
+                DbDriver::Oracle => {
+                    if struct_changed {
+                        stmts.push(format!(
+                            "ALTER TABLE {qtable} MODIFY ({});",
                             format_col_def(driver, new_col, false)
                         ));
                     }
@@ -383,7 +423,7 @@ pub fn generate_alter_ddl(
                         ));
                     }
                 }
-                DbDriver::Redis => {}
+                DbDriver::Redis | DbDriver::Mongodb => {}
             }
         }
     }
@@ -396,14 +436,12 @@ pub fn generate_alter_ddl(
         if !old_idx.name.eq_ignore_ascii_case("PRIMARY") && !desired_idx_names.contains(old_idx.name.as_str()) {
             let drop_stmt = match driver {
                 DbDriver::Mysql => format!(
-                    "DROP INDEX {} ON {};",
+                    "DROP INDEX {} ON {qtable};",
                     quote_ident(driver, &old_idx.name),
-                    quote_ident(driver, table_name)
                 ),
                 DbDriver::Mssql => format!(
-                    "DROP INDEX {} ON {};",
+                    "DROP INDEX {} ON {qtable};",
                     quote_ident(driver, &old_idx.name),
-                    quote_ident(driver, table_name)
                 ),
                 _ => format!("DROP INDEX {};", quote_ident(driver, &old_idx.name)),
             };

@@ -16,6 +16,9 @@ import type {
   ImportResult,
   IndexDef,
   JsonExportMode,
+  MongoCommandResult,
+  MongoFindResult,
+  MongoIndexInfo,
   ObjectTree,
   QueryColumnMeta,
   QueryHistoryEntry,
@@ -128,6 +131,59 @@ export const api = {
       command,
       db: db ?? null,
     }),
+
+  mongoFindDocuments: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+    filterJson?: string;
+    sortJson?: string;
+    page: number;
+    pageSize: number;
+  }) => invoke<MongoFindResult>('mongo_find_documents', { req }),
+
+  mongoInsertDocument: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+    document: unknown;
+  }) => invoke<unknown>('mongo_insert_document', { req }),
+
+  mongoUpdateDocument: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+    documentId: unknown;
+    document: unknown;
+  }) => invoke<number>('mongo_update_document', { req }),
+
+  mongoDeleteDocument: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+    documentId: unknown;
+  }) => invoke<number>('mongo_delete_document', { req }),
+
+  mongoListIndexes: (connectionId: string, database: string, collection: string) =>
+    invoke<MongoIndexInfo[]>('mongo_list_indexes', { connectionId, database, collection }),
+
+  mongoRunCommand: (req: {
+    connectionId: string;
+    database: string;
+    commandJson: string;
+  }) => invoke<MongoCommandResult>('mongo_run_command', { req }),
+
+  mongoCreateCollection: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+  }) => invoke<void>('mongo_create_collection', { req }),
+
+  mongoDropCollection: (req: {
+    connectionId: string;
+    database: string;
+    collection: string;
+  }) => invoke<void>('mongo_drop_collection', { req }),
 
   exportData: (req: {
     connectionId: string;
@@ -243,7 +299,7 @@ export function quoteTableTarget(
       ? `${quoteSingleIdent('mysql', db)}.${quoteSingleIdent('mysql', tableName)}`
       : quoteSingleIdent('mysql', tableName);
   }
-  if (driver === 'postgres' || driver === 'mssql') {
+  if (driver === 'postgres' || driver === 'mssql' || driver === 'oracle') {
     return tableName
       .split('.')
       .map((part) => quoteSingleIdent(driver, part))
@@ -315,7 +371,7 @@ export function resolveRenamedTableName(
   const newShortName = shortDot >= 0 ? trimmed.slice(shortDot + 1).trim() : trimmed;
   if (!newShortName) return oldTableName;
 
-  if ((driver === 'postgres' || driver === 'mssql') && oldTableName.includes('.')) {
+  if ((driver === 'postgres' || driver === 'mssql' || driver === 'oracle') && oldTableName.includes('.')) {
     const schemaPart = oldTableName.slice(0, oldTableName.lastIndexOf('.'));
     return `${schemaPart}.${newShortName}`;
   }
@@ -334,8 +390,8 @@ export function buildRenameTableSql(
   if (driver === 'mysql') {
     return `ALTER TABLE ${quoteTableTarget('mysql', database, oldTableName)} RENAME TO ${quoteTableTarget('mysql', database, newShortName)};`;
   }
-  if (driver === 'postgres') {
-    return `ALTER TABLE ${quoteTableTarget('postgres', database, oldTableName)} RENAME TO ${quoteSingleIdent('postgres', newShortName)};`;
+  if (driver === 'postgres' || driver === 'oracle') {
+    return `ALTER TABLE ${quoteTableTarget(driver, database, oldTableName)} RENAME TO ${quoteSingleIdent(driver, newShortName)};`;
   }
   if (driver === 'mssql') {
     const oldEsc = oldTableName.replace(/'/g, "''");

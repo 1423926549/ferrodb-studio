@@ -31,7 +31,7 @@ export const RenameTableModal: React.FC<RenameTableModalProps> = ({
 }) => {
   const { schemaPrefix, shortOldName } = useMemo(() => {
     const dotIdx = tableName.lastIndexOf('.');
-    if (dotIdx > 0 && (conn?.driver === 'postgres' || conn?.driver === 'mssql')) {
+    if (dotIdx > 0 && (conn?.driver === 'postgres' || conn?.driver === 'mssql' || conn?.driver === 'oracle')) {
       return {
         schemaPrefix: tableName.slice(0, dotIdx + 1),
         shortOldName: tableName.slice(dotIdx + 1),

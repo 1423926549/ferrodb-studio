@@ -322,7 +322,8 @@ export function formatWhereColumnIdent(
     forceQuote ||
     !/^[A-Za-z_][A-Za-z0-9_$]*$/.test(colName) ||
     SQL_RESERVED_WORDS.has(colName.toUpperCase()) ||
-    (driver === 'postgres' && /[A-Z]/.test(colName));
+    (driver === 'postgres' && /[A-Z]/.test(colName)) ||
+    (driver === 'oracle' && /[a-z]/.test(colName));
 
   if (!needsQuote) {
     return colName;

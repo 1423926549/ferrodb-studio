@@ -91,6 +91,19 @@ const DEFAULT_TYPES: Record<string, FerroComboboxOption[]> = {
     { value: 'UNIQUEIDENTIFIER', description: 'UUID' },
     { value: 'VARBINARY', description: '二进制' },
   ],
+  oracle: [
+    { value: 'NUMBER', description: '数值/整型/浮点' },
+    { value: 'VARCHAR2', description: '变长字符串' },
+    { value: 'NVARCHAR2', description: 'Unicode 变长' },
+    { value: 'CHAR', description: '定长字符串' },
+    { value: 'CLOB', description: '大文本' },
+    { value: 'NCLOB', description: 'Unicode 大文本' },
+    { value: 'DATE', description: '日期时间' },
+    { value: 'TIMESTAMP', description: '高精度时间戳' },
+    { value: 'BLOB', description: '二进制大对象' },
+    { value: 'RAW', description: '定长二进制' },
+    { value: 'FLOAT', description: '浮点' },
+  ],
 };
 
 export const TableDesignerView: React.FC<TableDesignerViewProps> = ({

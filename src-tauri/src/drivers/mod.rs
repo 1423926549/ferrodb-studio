@@ -1,5 +1,7 @@
+pub mod mongodb_driver;
 pub mod mssql;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
 pub mod redis_driver;
 pub mod sqlite;
@@ -316,7 +318,8 @@ pub fn statement_expects_result_set(driver: DbDriver, stmt: &str) -> bool {
                 || upper.starts_with("SP_")
                 || contains_sql_keyword(body, "OUTPUT")
         }
-        DbDriver::Redis => false,
+        DbDriver::Oracle => matches!(upper.as_str(), "DESCRIBE" | "DESC"),
+        DbDriver::Redis | DbDriver::Mongodb => false,
     }
 }
 
@@ -554,6 +557,8 @@ pub fn effective_host_port(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> 
         DbDriver::Postgres => 5432,
         DbDriver::Redis => 6379,
         DbDriver::Mssql => 1433,
+        DbDriver::Oracle => 1521,
+        DbDriver::Mongodb => 27017,
         DbDriver::Sqlite => 0,
     };
     (

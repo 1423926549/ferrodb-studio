@@ -439,7 +439,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           });
         }
         items.push({
-          label: '新建查询 (SQL)',
+          label: conn.driver === 'mongodb' ? '打开命令终端' : '新建查询 (SQL)',
           icon: <TerminalSquare size={13} />,
           onClick: () => onNewSqlForConn(conn),
         });
@@ -480,6 +480,31 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       const dbKey = `${t.conn.id}:${t.database}`;
       const isExpanded = expandedDbs.has(dbKey);
       const dbNode = trees[t.conn.id]?.databases.find((d) => d.name === t.database);
+      if (t.conn.driver === 'mongodb') {
+        return [
+          {
+            label: isExpanded ? '收起数据库' : '展开数据库',
+            icon: isExpanded ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
+            onClick: () => toggleDb(t.conn.id, t.database, dbNode?.tablesLoaded),
+          },
+          {
+            label: '新建集合',
+            icon: <Plus size={13} />,
+            onClick: () => onNewTable(t.conn, t.database),
+          },
+          {
+            label: '命令终端',
+            icon: <TerminalSquare size={13} />,
+            onClick: () => onNewSqlForConn(t.conn, t.database),
+          },
+          {
+            label: '刷新集合清单',
+            icon: <RefreshCw size={13} />,
+            dividerBefore: true,
+            onClick: () => void onLoadDatabaseTables(t.conn.id, t.database, true),
+          },
+        ];
+      }
       const items: MenuItem[] = [
         {
           label: isExpanded ? '收起数据库' : '展开数据库',
@@ -537,6 +562,31 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       const isTables = t.folderKind === 'table';
       const folderKey = `${t.conn.id}:${t.database}:${isTables ? 'tables' : 'views'}`;
       const isOpen = categoryFolderOverrides[folderKey] ?? isTables;
+      if (t.conn.driver === 'mongodb') {
+        return [
+          {
+            label: isOpen ? '收起集合列表' : '展开集合列表',
+            icon: isOpen ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
+            onClick: () => toggleCategoryFolder(folderKey, isOpen),
+          },
+          {
+            label: '新建集合',
+            icon: <Plus size={13} />,
+            onClick: () => onNewTable(t.conn, t.database),
+          },
+          {
+            label: '命令终端',
+            icon: <TerminalSquare size={13} />,
+            onClick: () => onNewSqlForConn(t.conn, t.database),
+          },
+          {
+            label: '刷新集合清单',
+            icon: <RefreshCw size={13} />,
+            dividerBefore: true,
+            onClick: () => void onLoadDatabaseTables(t.conn.id, t.database, true),
+          },
+        ];
+      }
       const items: MenuItem[] = [
         {
           label: isOpen
@@ -608,6 +658,28 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           danger: true,
           dividerBefore: true,
           onClick: () => onDeleteSavedScript(t.script.id),
+        },
+      ];
+    }
+
+    if (t.conn.driver === 'mongodb') {
+      return [
+        {
+          label: '浏览文档',
+          icon: <Table2 size={13} />,
+          onClick: () => onOpenTableData(t.conn, t.database, t.tableName),
+        },
+        {
+          label: '命令终端',
+          icon: <TerminalSquare size={13} />,
+          onClick: () => onNewSqlForConn(t.conn, t.database),
+        },
+        {
+          label: '删除集合',
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => onDropTable(t.conn, t.database, t.tableName, 'table'),
         },
       ];
     }
@@ -742,11 +814,13 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     dbName: string,
     tbl: TableObject,
   ) => {
+    const isMongo = conn.driver === 'mongodb';
     const isView = tbl.kind === 'view';
     const isActiveTable = Boolean(
       activeTab &&
         activeTab.connectionId === conn.id &&
         (activeTab.kind === 'data' ||
+          activeTab.kind === 'mongo' ||
           (activeTab.kind === 'designer' && !activeTab.isNewTable)) &&
         activeTab.database === dbName &&
         activeTab.tableName === tbl.name,
@@ -786,8 +860,17 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                 ? 'var(--border-color)'
                 : 'transparent',
           }}
-          title={`${tbl.name}（单击选中，双击打开，展开可查看列与索引）`}
-          onClick={() => setSelectedTreeTable(tableKey)}
+          title={
+            isMongo
+              ? `${tbl.name}（点击浏览集合文档）`
+              : `${tbl.name}（单击选中，双击打开，展开可查看列与索引）`
+          }
+          onClick={() => {
+            setSelectedTreeTable(tableKey);
+            if (isMongo) {
+              onOpenTableData(conn, dbName, tbl.name);
+            }
+          }}
           onDoubleClick={() => onOpenTableData(conn, dbName, tbl.name)}
           onContextMenu={(e) =>
             openContextMenu(e, {
@@ -800,29 +883,31 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           }
         >
           <div className="flex items-center gap-1 min-w-0">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleTableExpand(conn.id, dbName, tbl.name);
-              }}
-              onDoubleClick={(e) => e.stopPropagation()}
-              className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
-              style={{ color: 'var(--text-muted)' }}
-              title={isTableExpanded ? '收起列与索引' : '展开列与索引'}
-            >
-              {isLoadingSchema ? (
-                <RefreshCw
-                  size={11}
-                  className="animate-spin shrink-0"
-                  style={{ color: 'var(--accent)' }}
-                />
-              ) : isTableExpanded ? (
-                <ChevronDown size={12} className="shrink-0" />
-              ) : (
-                <ChevronRight size={12} className="shrink-0" />
-              )}
-            </button>
+            {!isMongo && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleTableExpand(conn.id, dbName, tbl.name);
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="p-0.5 -ml-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+                title={isTableExpanded ? '收起列与索引' : '展开列与索引'}
+              >
+                {isLoadingSchema ? (
+                  <RefreshCw
+                    size={11}
+                    className="animate-spin shrink-0"
+                    style={{ color: 'var(--accent)' }}
+                  />
+                ) : isTableExpanded ? (
+                  <ChevronDown size={12} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={12} className="shrink-0" />
+                )}
+              </button>
+            )}
             {isView ? (
               <Eye size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
             ) : (
@@ -1138,7 +1223,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                   activeTab.tableName,
               );
               const hasActiveRedisDb = Boolean(
-                activeTab && activeTab.connectionId === conn.id && activeTab.kind === 'redis',
+                activeTab &&
+                  activeTab.connectionId === conn.id &&
+                  (activeTab.kind === 'redis' || activeTab.kind === 'mongo'),
               );
               const hasActiveDbOverview = Boolean(
                 activeTab && activeTab.connectionId === conn.id && activeTab.kind === 'db-overview',
@@ -1256,32 +1343,48 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                           items: TableObject[];
                           isOpen: boolean;
                           isActiveFolder: boolean;
-                        }> = [
-                          {
-                            folderKind: 'table',
-                            key: `${dbKey}:tables`,
-                            label: '表',
-                            emptyText: '暂无数据表',
-                            items: tableItems,
-                            isOpen:
-                              hasFilter && tableItems.length > 0
-                                ? true
-                                : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
-                            isActiveFolder: activeOverviewFilter === 'table',
-                          },
-                          {
-                            folderKind: 'view',
-                            key: `${dbKey}:views`,
-                            label: '视图',
-                            emptyText: '暂无视图',
-                            items: viewItems,
-                            isOpen:
-                              hasFilter && viewItems.length > 0
-                                ? true
-                                : (categoryFolderOverrides[`${dbKey}:views`] ?? false),
-                            isActiveFolder: activeOverviewFilter === 'view',
-                          },
-                        ];
+                        }> =
+                          conn.driver === 'mongodb'
+                            ? [
+                                {
+                                  folderKind: 'table',
+                                  key: `${dbKey}:tables`,
+                                  label: '集合',
+                                  emptyText: '暂无集合',
+                                  items: tableItems,
+                                  isOpen:
+                                    hasFilter && tableItems.length > 0
+                                      ? true
+                                      : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
+                                  isActiveFolder: activeOverviewFilter === 'table',
+                                },
+                              ]
+                            : [
+                                {
+                                  folderKind: 'table',
+                                  key: `${dbKey}:tables`,
+                                  label: '表',
+                                  emptyText: '暂无数据表',
+                                  items: tableItems,
+                                  isOpen:
+                                    hasFilter && tableItems.length > 0
+                                      ? true
+                                      : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
+                                  isActiveFolder: activeOverviewFilter === 'table',
+                                },
+                                {
+                                  folderKind: 'view',
+                                  key: `${dbKey}:views`,
+                                  label: '视图',
+                                  emptyText: '暂无视图',
+                                  items: viewItems,
+                                  isOpen:
+                                    hasFilter && viewItems.length > 0
+                                      ? true
+                                      : (categoryFolderOverrides[`${dbKey}:views`] ?? false),
+                                  isActiveFolder: activeOverviewFilter === 'view',
+                                },
+                              ];
 
                         return (
                           <div key={db.name} className="space-y-0.5">
@@ -1651,7 +1754,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       >
         <span className="flex items-center gap-1.5">
           <span className="led-dot led-ok" />
-          <span>Rust 5 引擎内核</span>
+          <span>Rust 7 引擎内核</span>
         </span>
         <span className="mono-num">AES-256-GCM</span>
       </div>

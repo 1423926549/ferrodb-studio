@@ -1,4 +1,4 @@
-export type DbDriver = 'sqlite' | 'mysql' | 'postgres' | 'redis' | 'mssql';
+export type DbDriver = 'sqlite' | 'mysql' | 'postgres' | 'redis' | 'mssql' | 'oracle' | 'mongodb';
 export type EnvKind = 'dev' | 'staging' | 'prod';
 export type ThemePolarity = 'dark' | 'light';
 export type TransferFormat = 'csv' | 'json' | 'sql';
@@ -197,6 +197,24 @@ export interface RedisCommandResult {
   executionMs: number;
 }
 
+export interface MongoFindResult {
+  documents: unknown[];
+  totalCount: number;
+  executionMs: number;
+  message: string;
+}
+
+export interface MongoCommandResult {
+  output: unknown;
+  executionMs: number;
+}
+
+export interface MongoIndexInfo {
+  name: string;
+  key: unknown;
+  unique: boolean;
+}
+
 export interface ExportResult {
   rowsExported: number;
   outputPath: string;
@@ -235,6 +253,7 @@ export type WorkspaceTabKind =
   | 'sql'
   | 'designer'
   | 'redis'
+  | 'mongo'
   | 'conn-overview'
   | 'db-overview';
 

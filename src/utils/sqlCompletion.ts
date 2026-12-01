@@ -791,6 +791,8 @@ export function createContextualSqlCompletionSource(
         starters.push('SHOW TABLES', 'SHOW DATABASES', 'SHOW CREATE TABLE');
       } else if (data.driver === 'sqlite') {
         starters.push('PRAGMA');
+      } else if (data.driver === 'oracle') {
+        starters.push('FETCH FIRST', 'OFFSET', 'FROM DUAL', 'COMMENT ON COLUMN', 'MERGE INTO');
       }
       addKeywords(bag, starters, 95);
       return { from, validFor: /^[\w$]*$/, options: Array.from(bag.values()) };

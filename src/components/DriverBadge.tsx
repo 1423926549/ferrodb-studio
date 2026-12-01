@@ -7,6 +7,8 @@ const DRIVER_META: Record<DbDriver, { label: string; bg: string; fg: string }> =
   postgres: { label: 'PGSQL', bg: 'var(--badge-postgres-soft)', fg: 'var(--badge-postgres)' },
   redis: { label: 'REDIS', bg: 'var(--danger-soft)', fg: 'var(--danger)' },
   mssql: { label: 'MSSQL', bg: 'var(--warning-soft)', fg: 'var(--warning)' },
+  oracle: { label: 'ORACLE', bg: 'var(--badge-oracle-soft)', fg: 'var(--badge-oracle)' },
+  mongodb: { label: 'MONGO', bg: 'var(--badge-mongo-soft)', fg: 'var(--badge-mongo)' },
 };
 
 export const DriverBadge: React.FC<{ driver: DbDriver }> = ({ driver }) => {

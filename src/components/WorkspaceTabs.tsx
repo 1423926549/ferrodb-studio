@@ -80,6 +80,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       case 'designer':
         return <Wrench size={14} />;
       case 'redis':
+      case 'mongo':
         return <Layers size={14} />;
       case 'conn-overview':
         return <Server size={14} />;

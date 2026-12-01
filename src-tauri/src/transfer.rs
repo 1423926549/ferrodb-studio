@@ -1434,7 +1434,7 @@ fn build_auto_create_columns(driver_kind: DbDriver, col_names: &[String]) -> Vec
         .collect()
 }
 
-fn build_batched_insert_statements(
+pub fn build_batched_insert_statements(
     driver_kind: DbDriver,
     database: Option<&str>,
     table_name: &str,
@@ -1458,20 +1458,37 @@ fn build_batched_insert_statements(
     let cols_joined = qcols.join(", ");
 
     for chunk in rows.chunks(batch_size.max(1)) {
-        let mut tuples = Vec::with_capacity(chunk.len());
-        for row in chunk {
-            let vals: Vec<String> = (0..columns.len())
-                .map(|i| {
-                    let val = row.get(i).unwrap_or(&Value::Null);
-                    format_sql_literal(driver_kind, val)
-                })
-                .collect();
-            tuples.push(format!("({})", vals.join(", ")));
+        if driver_kind == DbDriver::Oracle && chunk.len() > 1 {
+            let mut into_clauses = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let vals: Vec<String> = (0..columns.len())
+                    .map(|i| {
+                        let val = row.get(i).unwrap_or(&Value::Null);
+                        format_sql_literal(driver_kind, val)
+                    })
+                    .collect();
+                into_clauses.push(format!("  INTO {qtable} ({cols_joined}) VALUES ({})", vals.join(", ")));
+            }
+            statements.push(format!(
+                "INSERT ALL\n{}\nSELECT 1 FROM DUAL",
+                into_clauses.join("\n")
+            ));
+        } else {
+            let mut tuples = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let vals: Vec<String> = (0..columns.len())
+                    .map(|i| {
+                        let val = row.get(i).unwrap_or(&Value::Null);
+                        format_sql_literal(driver_kind, val)
+                    })
+                    .collect();
+                tuples.push(format!("({})", vals.join(", ")));
+            }
+            statements.push(format!(
+                "INSERT INTO {qtable} ({cols_joined}) VALUES {}",
+                tuples.join(", ")
+            ));
         }
-        statements.push(format!(
-            "INSERT INTO {qtable} ({cols_joined}) VALUES {}",
-            tuples.join(", ")
-        ));
     }
     statements
 }

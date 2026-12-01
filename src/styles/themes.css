@@ -31,6 +31,7 @@
    DARK POLARITY: Bioluminescent Glass
    --------------------------------------------------------- */
 .ferro-shell[data-polarity="dark"] {
+  color-scheme: dark;
   --shell-bg: #060a14;
   --island-bg: rgba(13, 21, 38, 0.72);
   --surface-bg: rgba(17, 27, 48, 0.78);
@@ -63,6 +64,10 @@
   --badge-mysql-soft: rgba(56, 189, 248, 0.17);
   --badge-postgres: #818cf8;
   --badge-postgres-soft: rgba(129, 140, 248, 0.19);
+  --badge-oracle: #f97316;
+  --badge-oracle-soft: rgba(249, 115, 22, 0.18);
+  --badge-mongo: #22c55e;
+  --badge-mongo-soft: rgba(34, 197, 94, 0.18);
 }
 
 .ferro-shell[data-polarity="dark"][data-driver="mysql"] {
@@ -105,6 +110,22 @@
   --aura-secondary: rgba(99, 102, 241, 0.14);
 }
 
+.ferro-shell[data-polarity="dark"][data-driver="oracle"] {
+  --accent: #fb923c;
+  --accent-soft: rgba(251, 146, 60, 0.2);
+  --accent-contrast: #240c02;
+  --aura-primary: rgba(251, 146, 60, 0.25);
+  --aura-secondary: rgba(249, 115, 22, 0.14);
+}
+
+.ferro-shell[data-polarity="dark"][data-driver="mongodb"] {
+  --accent: #22c55e;
+  --accent-soft: rgba(34, 197, 94, 0.19);
+  --accent-contrast: #031d0c;
+  --aura-primary: rgba(34, 197, 94, 0.24);
+  --aura-secondary: rgba(16, 185, 129, 0.14);
+}
+
 .ferro-shell[data-polarity="dark"][data-env="prod"] {
   --aura-secondary: rgba(251, 113, 133, 0.24);
 }
@@ -113,6 +134,7 @@
    LIGHT POLARITY: Floating Islands Daylight
    --------------------------------------------------------- */
 .ferro-shell[data-polarity="light"] {
+  color-scheme: light;
   --shell-bg: #e5ebf3;
   --island-bg: rgba(255, 255, 255, 0.94);
   --surface-bg: #ffffff;
@@ -145,6 +167,10 @@
   --badge-mysql-soft: rgba(2, 132, 199, 0.12);
   --badge-postgres: #4f46e5;
   --badge-postgres-soft: rgba(79, 70, 229, 0.12);
+  --badge-oracle: #ea580c;
+  --badge-oracle-soft: rgba(234, 88, 12, 0.12);
+  --badge-mongo: #16a34a;
+  --badge-mongo-soft: rgba(22, 163, 74, 0.12);
 }
 
 .ferro-shell[data-polarity="light"][data-driver="mysql"] {
@@ -175,6 +201,18 @@
   --accent: #7c3aed;
   --accent-soft: rgba(124, 58, 237, 0.11);
   --aura-primary: rgba(124, 58, 237, 0.1);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="oracle"] {
+  --accent: #ea580c;
+  --accent-soft: rgba(234, 88, 12, 0.12);
+  --aura-primary: rgba(234, 88, 12, 0.11);
+}
+
+.ferro-shell[data-polarity="light"][data-driver="mongodb"] {
+  --accent: #16a34a;
+  --accent-soft: rgba(22, 163, 74, 0.12);
+  --aura-primary: rgba(22, 163, 74, 0.1);
 }
 
 .ferro-shell[data-polarity="light"][data-env="prod"] {
@@ -596,40 +634,66 @@
   }
 }
 
-/* Compact horizontal scrollbar for workspace tabs */
-.tab-scroll::-webkit-scrollbar {
-  height: 3px;
-  width: 0;
-}
-
-.tab-scroll::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 9999px;
-}
-
-.tab-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-/* Nice scrollbars */
-.nice-scroll {
-  scrollbar-gutter: stable;
-}
-
-.nice-scroll::-webkit-scrollbar,
+/* Global sleek scrollbars inside shell (prevents native white scrollbars) */
+.ferro-shell *::-webkit-scrollbar,
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
-.nice-scroll::-webkit-scrollbar-thumb,
+.ferro-shell *::-webkit-scrollbar-thumb,
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 9999px;
 }
 
-.nice-scroll::-webkit-scrollbar-track,
+.ferro-shell *::-webkit-scrollbar-thumb:hover,
+.cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.ferro-shell *::-webkit-scrollbar-track,
+.ferro-shell *::-webkit-scrollbar-corner,
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Compact horizontal scrollbar for workspace tabs */
+.ferro-shell .tab-scroll::-webkit-scrollbar {
+  height: 3px;
+  width: 0;
+}
+
+.ferro-shell .tab-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+.ferro-shell .tab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Nice scrollbars (reserves stable gutter to avoid layout shift) */
+.nice-scroll {
+  scrollbar-gutter: stable;
+}
+
+.nice-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.nice-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+.nice-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.nice-scroll::-webkit-scrollbar-track,
+.nice-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }
 

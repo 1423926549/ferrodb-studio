@@ -19,6 +19,94 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      tokens.push(text.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      tokens.push(
+        <strong key={key++} className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      tokens.push(
+        <code
+          key={key++}
+          className="font-mono text-[11px] px-1 py-0.5 rounded"
+          style={{
+            background: 'var(--surface-hover)',
+            color: 'var(--accent)',
+          }}
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    }
+    lastIdx = match.index + token.length;
+  }
+
+  if (lastIdx < text.length) {
+    tokens.push(text.slice(lastIdx));
+  }
+  return tokens;
+}
+
+function renderReleaseNotes(body: string): React.ReactNode[] {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let key = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(
+        <div
+          key={key++}
+          className="text-[13px] font-bold pt-1 first:pt-0 pb-0.5 border-b"
+          style={{ color: 'var(--text-primary)', borderColor: 'var(--border-color)' }}
+        >
+          {renderInlineMarkdown(headingMatch[2])}
+        </div>,
+      );
+      continue;
+    }
+
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      blocks.push(
+        <div key={key++} className="flex items-start gap-2 pl-0.5" style={{ color: 'var(--text-secondary)' }}>
+          <span
+            className="mt-[7px] w-1.5 h-1.5 rounded-full shrink-0"
+            style={{ background: 'var(--accent)' }}
+          />
+          <div className="min-w-0 flex-1 break-words">{renderInlineMarkdown(bulletMatch[1])}</div>
+        </div>,
+      );
+      continue;
+    }
+
+    blocks.push(
+      <p key={key++} className="m-0 break-words" style={{ color: 'var(--text-secondary)' }}>
+        {renderInlineMarkdown(line)}
+      </p>,
+    );
+  }
+
+  return blocks;
+}
+
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   open,
   initialUpdate,
@@ -124,7 +212,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       style={{ background: 'rgba(5, 8, 16, 0.62)', backdropFilter: 'blur(6px)' }}
     >
       <div
-        className="island-card w-full max-w-lg overflow-hidden"
+        className="island-card w-full max-w-xl overflow-hidden"
         style={{ background: 'var(--surface-elevated)' }}
       >
         <div
@@ -189,16 +277,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </div>
 
               {update.body && (
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <div className="font-semibold" style={{ color: 'var(--text-secondary)' }}>
                     更新说明
                   </div>
-                  <pre
-                    className="p-3 rounded-xl border font-sans whitespace-pre-wrap leading-5 max-h-44 overflow-auto m-0"
+                  <div
+                    className="p-3.5 rounded-xl border max-h-72 overflow-y-auto overflow-x-hidden nice-scroll select-text cursor-text space-y-2 leading-relaxed"
                     style={{ background: 'var(--surface-bg)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
                   >
-                    {update.body}
-                  </pre>
+                    {renderReleaseNotes(update.body)}
+                  </div>
                 </div>
               )}
 

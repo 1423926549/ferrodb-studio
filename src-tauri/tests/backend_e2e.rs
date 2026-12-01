@@ -14,8 +14,8 @@ use ferrodb_lib::models::{
 };
 use ferrodb_lib::storage::AppStorage;
 use ferrodb_lib::transfer::{
-    preview_csv_import, run_export, run_export_result_set, run_export_with_progress, run_import,
-    run_import_with_progress, ProgressCallback,
+    build_batched_insert_statements, preview_csv_import, run_export, run_export_result_set,
+    run_export_with_progress, run_import, run_import_with_progress, ProgressCallback,
 };
 use serde_json::{json, Map};
 use std::sync::atomic::AtomicBool;
@@ -1371,4 +1371,120 @@ async fn multi_table_database_export_sql_and_directory() {
 
     drv.close().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn deserializes_oracle_and_mongodb_drivers_and_as_str() {
+    let oracle_drv: DbDriver = serde_json::from_str("\"oracle\"").unwrap();
+    let mongo_drv: DbDriver = serde_json::from_str("\"mongodb\"").unwrap();
+    assert_eq!(oracle_drv, DbDriver::Oracle);
+    assert_eq!(mongo_drv, DbDriver::Mongodb);
+    assert_eq!(oracle_drv.as_str(), "oracle");
+    assert_eq!(mongo_drv.as_str(), "mongodb");
+}
+
+#[test]
+fn generates_oracle_ddl_and_schema_qualified_quoting() {
+    assert_eq!(
+        quote_table_name(DbDriver::Oracle, Some("HR"), "EMPLOYEES"),
+        "\"HR\".\"EMPLOYEES\""
+    );
+    assert_eq!(
+        quote_table_name(DbDriver::Oracle, Some("ORCLPDB1"), "HR.EMPLOYEES"),
+        "\"HR\".\"EMPLOYEES\""
+    );
+
+    let id_col = ColumnDef {
+        name: "ID".into(),
+        data_type: "NUMBER".into(),
+        length: Some("10".into()),
+        nullable: false,
+        is_primary_key: true,
+        default_value: None,
+        comment: Some("主键".into()),
+    };
+    let name_col = ColumnDef {
+        name: "FULL_NAME".into(),
+        data_type: "VARCHAR2".into(),
+        length: Some("64".into()),
+        nullable: false,
+        is_primary_key: false,
+        default_value: None,
+        comment: None,
+    };
+
+    let create_sql = generate_create_table_sql(
+        DbDriver::Oracle,
+        "HR.EMPLOYEES",
+        &[id_col.clone(), name_col.clone()],
+        &[],
+    );
+    assert!(create_sql.contains("CREATE TABLE \"HR\".\"EMPLOYEES\""));
+    assert!(create_sql.contains("\"FULL_NAME\" VARCHAR2(64) NOT NULL"));
+    assert!(create_sql.contains("COMMENT ON COLUMN \"HR\".\"EMPLOYEES\".\"ID\" IS '主键';"));
+
+    let mut modified_name = name_col.clone();
+    modified_name.length = Some("128".into());
+    modified_name.comment = Some("姓名".into());
+    let email_col = ColumnDef {
+        name: "EMAIL".into(),
+        data_type: "VARCHAR2".into(),
+        length: Some("120".into()),
+        nullable: true,
+        is_primary_key: false,
+        default_value: None,
+        comment: Some("邮箱".into()),
+    };
+
+    let alter_sql = generate_alter_ddl(
+        DbDriver::Oracle,
+        "HR.EMPLOYEES",
+        &[id_col.clone(), name_col],
+        &[id_col, modified_name, email_col],
+        &[],
+        &[],
+    );
+    assert!(alter_sql.contains("ALTER TABLE \"HR\".\"EMPLOYEES\" ADD \"EMAIL\" VARCHAR2(120);"));
+    assert!(
+        alter_sql.contains("ALTER TABLE \"HR\".\"EMPLOYEES\" MODIFY (\"FULL_NAME\" VARCHAR2(128) NOT NULL);")
+    );
+    assert!(alter_sql.contains("COMMENT ON COLUMN \"HR\".\"EMPLOYEES\".\"FULL_NAME\" IS '姓名';"));
+    assert!(alter_sql.contains("COMMENT ON COLUMN \"HR\".\"EMPLOYEES\".\"EMAIL\" IS '邮箱';"));
+}
+
+#[test]
+fn builds_oracle_insert_all_and_single_row_insert() {
+    let cols = vec!["ID".to_string(), "NAME".to_string()];
+    let multi_rows = vec![
+        vec![json!(1), json!("Alice")],
+        vec![json!(2), json!("Bob")],
+    ];
+    let stmts = build_batched_insert_statements(
+        DbDriver::Oracle,
+        Some("HR"),
+        "EMPLOYEES",
+        &cols,
+        &multi_rows,
+        false,
+        50,
+    );
+    assert_eq!(stmts.len(), 1);
+    assert!(stmts[0].starts_with("INSERT ALL\n"));
+    assert!(stmts[0].contains("INTO \"HR\".\"EMPLOYEES\" (\"ID\", \"NAME\") VALUES (1, 'Alice')"));
+    assert!(stmts[0].contains("INTO \"HR\".\"EMPLOYEES\" (\"ID\", \"NAME\") VALUES (2, 'Bob')"));
+    assert!(stmts[0].ends_with("SELECT 1 FROM DUAL"));
+
+    let single = build_batched_insert_statements(
+        DbDriver::Oracle,
+        None,
+        "HR.EMPLOYEES",
+        &cols,
+        &[vec![json!(3), json!("Carol")]],
+        false,
+        50,
+    );
+    assert_eq!(
+        single[0],
+        "INSERT INTO \"HR\".\"EMPLOYEES\" (\"ID\", \"NAME\") VALUES (3, 'Carol')"
+    );
 }

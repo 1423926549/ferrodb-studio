@@ -63,6 +63,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   const [filter, setFilter] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | 'table' | 'view'>(initialKindFilter ?? 'all');
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const isMongo = conn.driver === 'mongodb';
 
   useEffect(() => {
     setSelectedTable(null);
@@ -124,12 +125,12 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
 
   useEffect(() => {
     onMetricsChange(tabId, {
-      rowLabel: `共 ${tables.length} 张表/视图`,
+      rowLabel: isMongo ? `共 ${tables.length} 个集合` : `共 ${tables.length} 张表/视图`,
       latencyMs: 0,
       statusText: `${conn.name} / ${database}`,
       pendingCount: 0,
     });
-  }, [tabId, tables.length, conn.name, database, onMetricsChange]);
+  }, [tabId, tables.length, conn.name, database, isMongo, onMetricsChange]);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
@@ -162,51 +163,55 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
               type="text"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="搜索表名/视图..."
+              placeholder={isMongo ? '搜索集合...' : '搜索表名/视图...'}
               className="input-ferro pl-7 w-44 text-xs"
             />
           </div>
 
-          <div
-            className="inline-flex items-center p-0.5 rounded-lg border text-xs"
-            style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
-          >
-            {(
-              [
-                ['all', '全部'],
-                ['table', '数据表'],
-                ['view', '视图'],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setKindFilter(k)}
-                className="px-2 py-0.5 rounded-md cursor-pointer font-medium transition"
-                style={{
-                  background: kindFilter === k ? 'var(--accent-soft)' : 'transparent',
-                  color: kindFilter === k ? 'var(--accent)' : 'var(--text-muted)',
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {!isMongo && (
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg border text-xs"
+              style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
+            >
+              {(
+                [
+                  ['all', '全部'],
+                  ['table', '数据表'],
+                  ['view', '视图'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setKindFilter(k)}
+                  className="px-2 py-0.5 rounded-md cursor-pointer font-medium transition"
+                  style={{
+                    background: kindFilter === k ? 'var(--accent-soft)' : 'transparent',
+                    color: kindFilter === k ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           <button type="button" onClick={onNewTable} className="btn-ferro btn-ferro-accent">
             <Plus size={13} />
-            <span>新建数据表</span>
+            <span>{isMongo ? '新建集合' : '新建数据表'}</span>
           </button>
           <button type="button" onClick={() => onNewQuery()} className="btn-ferro">
             <TerminalSquare size={13} />
-            <span>新建查询</span>
+            <span>{isMongo ? '命令终端' : '新建查询'}</span>
           </button>
-          <button type="button" onClick={onOpenImport} className="btn-ferro">
-            <Upload size={13} />
-            <span>导入</span>
-          </button>
+          {!isMongo && (
+            <button type="button" onClick={onOpenImport} className="btn-ferro">
+              <Upload size={13} />
+              <span>导入</span>
+            </button>
+          )}
           <button type="button" onClick={onRefreshTables} className="btn-ferro">
             <RefreshCw size={13} className={isLoadingTables ? 'animate-spin' : ''} />
             <span>刷新</span>
@@ -230,18 +235,26 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
             {isLoadingTables && tables.length === 0 ? (
               <tr>
                 <td colSpan={5} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
-                  正在加载数据表清单...
+                  {isMongo ? '正在加载集合清单...' : '正在加载数据表清单...'}
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
                 <td colSpan={5} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
                   <div className="flex flex-col items-center gap-2">
-                    <span>{filter ? '没有匹配的数据表或视图' : '当前数据库暂无数据表'}</span>
+                    <span>
+                      {filter
+                        ? isMongo
+                          ? '没有匹配的集合'
+                          : '没有匹配的数据表或视图'
+                        : isMongo
+                          ? '当前数据库暂无集合'
+                          : '当前数据库暂无数据表'}
+                    </span>
                     {!filter && (
                       <button type="button" onClick={onNewTable} className="btn-ferro">
                         <Plus size={13} />
-                        <span>新建第一张表</span>
+                        <span>{isMongo ? '新建第一个集合' : '新建第一张表'}</span>
                       </button>
                     )}
                   </div>
@@ -290,7 +303,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
                           color: kind === 'view' ? 'var(--accent)' : 'var(--text-secondary)',
                         }}
                       >
-                        {kind === 'view' ? 'VIEW' : 'TABLE'}
+                        {isMongo ? 'COLLECTION' : kind === 'view' ? 'VIEW' : 'TABLE'}
                       </span>
                     </td>
                     <td className="mono-num" style={{ color: 'var(--text-secondary)' }}>
@@ -309,36 +322,40 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
                           onClick={() => onOpenTableData(tbl.name)}
                           className="btn-ferro py-1 px-2 text-[11px] shrink-0"
                         >
-                          查看数据
+                          {isMongo ? '浏览文档' : '查看数据'}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenTableDesigner(tbl.name)}
-                          className="btn-ferro py-1 px-2 text-[11px] shrink-0"
-                          title="设计表结构"
-                        >
-                          <Wrench size={11} />
-                          <span>结构</span>
-                        </button>
-                        {kind === 'table' && (
-                          <button
-                            type="button"
-                            onClick={() => onRenameTable(tbl.name)}
-                            className="btn-ferro py-1 px-2 text-[11px] shrink-0"
-                            title="重命名表"
-                          >
-                            <Edit3 size={11} />
-                            <span>重命名</span>
-                          </button>
+                        {!isMongo && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onOpenTableDesigner(tbl.name)}
+                              className="btn-ferro py-1 px-2 text-[11px] shrink-0"
+                              title="设计表结构"
+                            >
+                              <Wrench size={11} />
+                              <span>结构</span>
+                            </button>
+                            {kind === 'table' && (
+                              <button
+                                type="button"
+                                onClick={() => onRenameTable(tbl.name)}
+                                className="btn-ferro py-1 px-2 text-[11px] shrink-0"
+                                title="重命名表"
+                              >
+                                <Edit3 size={11} />
+                                <span>重命名</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenExport(tbl.name)}
+                              className="btn-ferro py-1 px-2 text-[11px] shrink-0"
+                              title="导出此表"
+                            >
+                              <Download size={11} />
+                            </button>
+                          </>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenExport(tbl.name)}
-                          className="btn-ferro py-1 px-2 text-[11px] shrink-0"
-                          title="导出此表"
-                        >
-                          <Download size={11} />
-                        </button>
                         <button
                           type="button"
                           onClick={() => onDropTable(tbl.name, kind)}

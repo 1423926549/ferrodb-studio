@@ -731,6 +731,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         return SQLite;
       case 'mssql':
         return MSSQL;
+      case 'oracle':
       default:
         return StandardSQL;
     }

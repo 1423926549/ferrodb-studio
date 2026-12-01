@@ -24,6 +24,8 @@ const DEFAULT_PORTS: Record<DbDriver, number> = {
   sqlite: 0,
   redis: 6379,
   mssql: 1433,
+  oracle: 1521,
+  mongodb: 27017,
 };
 
 export const ConnectionModal: React.FC<ConnectionModalProps> = ({
@@ -132,7 +134,9 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             ? 'sa'
             : nextDriver === 'mysql'
               ? 'root'
-              : '',
+              : nextDriver === 'oracle'
+                ? 'SYSTEM'
+                : '',
       );
     }
   };
@@ -212,6 +216,8 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     { id: 'sqlite', label: 'SQLite', portHint: '本地文件' },
     { id: 'redis', label: 'Redis', portHint: ':6379' },
     { id: 'mssql', label: 'SQL Server', portHint: ':1433' },
+    { id: 'oracle', label: 'Oracle', portHint: ':1521' },
+    { id: 'mongodb', label: 'MongoDB', portHint: ':27017' },
   ];
 
   return (
@@ -242,12 +248,12 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 max-h-[78vh] overflow-y-auto nice-scroll">
-          {/* 5 Database Engines */}
+          {/* 7 Database Engines */}
           <div>
             <div className="text-xs font-semibold mb-2" style={{ color: 'var(--text-secondary)' }}>
               数据库引擎
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {engines.map((eng) => {
                 const active = eng.id === driver;
                 return (
@@ -391,6 +397,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                       type="text"
                       value={host}
                       onChange={(e) => setHost(e.target.value)}
+                      placeholder={driver === 'mongodb' ? '127.0.0.1 或 mongodb://...' : ''}
                       className="input-ferro w-full font-mono"
                     />
                   </label>
@@ -405,13 +412,27 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   </label>
                   <label className="space-y-1">
                     <span style={{ color: 'var(--text-secondary)' }}>
-                      {driver === 'redis' ? '库编号 (0-15)' : '默认数据库'}
+                      {driver === 'redis'
+                        ? '库编号 (0-15)'
+                        : driver === 'oracle'
+                          ? '服务名 / SID'
+                          : driver === 'mongodb'
+                            ? '认证 / 默认库'
+                            : '默认数据库'}
                     </span>
                     <input
                       type="text"
                       value={database}
                       onChange={(e) => setDatabase(e.target.value)}
-                      placeholder={driver === 'redis' ? '0' : '可选'}
+                      placeholder={
+                        driver === 'redis'
+                          ? '0'
+                          : driver === 'oracle'
+                            ? '如 ORCLPDB1 或 sid:ORCL'
+                            : driver === 'mongodb'
+                              ? '可选（默认 admin）'
+                              : '可选'
+                      }
                       className="input-ferro w-full font-mono"
                     />
                   </label>
@@ -421,7 +442,13 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                       type="text"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
-                      placeholder={driver === 'redis' ? '默认可留空' : ''}
+                      placeholder={
+                        driver === 'redis'
+                          ? '默认可留空'
+                          : driver === 'mongodb'
+                            ? '可选（无鉴权留空）'
+                            : ''
+                      }
                       className="input-ferro w-full font-mono"
                     />
                   </label>
