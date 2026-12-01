@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Columns3,
   Copy,
+  CopyPlus,
   Maximize2,
   Plus,
   RefreshCw,
@@ -62,19 +63,39 @@ interface DataGridViewProps {
 }
 
 interface EditingCell {
-  rowIdx: number;
+  rowKey: string;
   colName: string;
   draft: string;
   isNull: boolean;
 }
 
 interface CellDetailState {
-  rowIdx: number;
+  rowKey: string;
   colName: string;
   dataType?: string;
   comment?: string | null;
   value: CellValue;
 }
+
+interface InsertedRowEntry {
+  id: number;
+  values: Record<string, CellValue>;
+  /** Key of anchor row after which this row should appear; null = bottom of table */
+  afterRowKey: string | null;
+}
+
+type DisplayRow =
+  | {
+      rowKey: string;
+      kind: 'base';
+      baseIdx: number;
+      baseRow: CellValue[];
+    }
+  | {
+      rowKey: string;
+      kind: 'inserted';
+      entry: InsertedRowEntry;
+    };
 
 function displayCell(val: CellValue): string {
   if (val === null || val === undefined) return 'NULL';
@@ -110,9 +131,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [schema, setSchema] = useState<TableSchema | null>(null);
 
   const [dirtyCells, setDirtyCells] = useState<Record<string, CellValue>>({});
-  const [insertedRows, setInsertedRows] = useState<Record<string, CellValue>[]>([]);
+  const [insertedRows, setInsertedRows] = useState<InsertedRowEntry[]>([]);
   const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
-  const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
+  const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<EditingCell | null>(null);
 
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
@@ -127,7 +148,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [rowCtxMenu, setRowCtxMenu] = useState<{
     x: number;
     y: number;
-    rowIdx: number;
+    rowKey: string;
+    displayIdx: number;
     colName: string;
     dataType?: string;
     comment?: string | null;
@@ -142,6 +164,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const editCancelledRef = useRef(false);
   const tabNavigatingRef = useRef(false);
   const lastInsertedRowRef = useRef<HTMLTableRowElement | null>(null);
+  const lastAddedInsIdRef = useRef<number | null>(null);
+  const lastSelectedRowPosRef = useRef<number | null>(null);
+  const insSeqRef = useRef(1);
   const [insertedScrollTick, setInsertedScrollTick] = useState(0);
   const activeQueryIdRef = useRef<string | null>(null);
   const loadTokenRef = useRef(0);
@@ -154,6 +179,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     setHighlightedCol(null);
     setCellDetail(null);
     setRowCtxMenu(null);
+    lastSelectedRowPosRef.current = null;
   }, [tableKey]);
 
   const loadSchema = useCallback(async () => {
@@ -196,6 +222,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       setInsertedRows([]);
       setDeletedRowIndices(new Set());
       setSelectedRows(new Set());
+      lastSelectedRowPosRef.current = null;
+      lastAddedInsIdRef.current = null;
       setEditing(null);
     } catch (err) {
       if (loadTokenRef.current !== token) return;
@@ -295,12 +323,65 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     return [];
   }, [schema, result]);
 
+  const totalCount = result?.totalCount ?? 0;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const cols = useMemo(() => result?.columns ?? [], [result]);
+  const baseRows = useMemo(() => result?.rows ?? [], [result]);
+
+  const displayRows = useMemo<DisplayRow[]>(() => {
+    const validKeys = new Set<string>();
+    for (let i = 0; i < baseRows.length; i += 1) {
+      validKeys.add(`base:${i}`);
+    }
+    for (const entry of insertedRows) {
+      validKeys.add(`ins:${entry.id}`);
+    }
+
+    const anchored = new Map<string, InsertedRowEntry[]>();
+    const bottomRows: InsertedRowEntry[] = [];
+    for (const entry of insertedRows) {
+      if (entry.afterRowKey === null || !validKeys.has(entry.afterRowKey)) {
+        bottomRows.push(entry);
+      } else {
+        const list = anchored.get(entry.afterRowKey);
+        if (list) list.push(entry);
+        else anchored.set(entry.afterRowKey, [entry]);
+      }
+    }
+
+    const list: DisplayRow[] = [];
+    const visited = new Set<string>();
+    const appendChildren = (anchorKey: string) => {
+      const children = anchored.get(anchorKey);
+      if (!children) return;
+      for (const child of children) {
+        const childKey = `ins:${child.id}`;
+        if (visited.has(childKey)) continue;
+        visited.add(childKey);
+        list.push({ rowKey: childKey, kind: 'inserted', entry: child });
+        appendChildren(childKey);
+      }
+    };
+
+    for (let i = 0; i < baseRows.length; i += 1) {
+      const key = `base:${i}`;
+      list.push({ rowKey: key, kind: 'base', baseIdx: i, baseRow: baseRows[i] });
+      appendChildren(key);
+    }
+    for (const entry of bottomRows) {
+      const key = `ins:${entry.id}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      list.push({ rowKey: key, kind: 'inserted', entry });
+      appendChildren(key);
+    }
+    return list;
+  }, [baseRows, insertedRows]);
+
   const buildMutationsAndPreview = useCallback((): {
     mutations: RowMutation[];
     previewSql: string;
   } => {
-    const cols = result?.columns ?? [];
-    const baseRows = result?.rows ?? [];
     const mutations: RowMutation[] = [];
     const previewLines: string[] = [];
 
@@ -310,7 +391,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       const sep = key.indexOf(':');
       const rIdx = Number(key.slice(0, sep));
       const colName = key.slice(sep + 1);
-      if (rIdx >= baseRows.length) continue; // inserted row handled below
+      if (rIdx >= baseRows.length) continue;
       if (deletedRowIndices.has(rIdx)) continue;
       const map = updatesByRow.get(rIdx) ?? {};
       map[colName] = val;
@@ -350,10 +431,11 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       previewLines.push(`DELETE FROM ${tableName} WHERE ${whereStr};`);
     }
 
-    // Inserted rows
-    for (const insRow of insertedRows) {
+    // Inserted rows (emit in visual display order)
+    for (const item of displayRows) {
+      if (item.kind !== 'inserted') continue;
       const cleanValues: Record<string, CellValue> = {};
-      for (const [k, v] of Object.entries(insRow)) {
+      for (const [k, v] of Object.entries(item.entry.values)) {
         if (v !== undefined) cleanValues[k] = v;
       }
       mutations.push({ kind: 'insert', values: cleanValues });
@@ -365,7 +447,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     }
 
     return { mutations, previewSql: previewLines.join('\n') };
-  }, [dirtyCells, insertedRows, deletedRowIndices, result, pkColumns, conn.driver, tableName]);
+  }, [dirtyCells, displayRows, deletedRowIndices, cols, baseRows, pkColumns, conn.driver, tableName]);
 
   const pendingCount =
     Object.keys(dirtyCells).length + insertedRows.length + deletedRowIndices.size;
@@ -428,72 +510,46 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     });
   }, [insertedScrollTick]);
 
-  const handleAddRow = () => {
-    const cols = result?.columns ?? [];
-    const blank: Record<string, CellValue> = {};
-    for (const col of cols) {
-      if (col.isPrimaryKey && col.dataType.toUpperCase().includes('INT')) {
-        continue; // allow auto-increment
+  const getCellValueForRow = useCallback(
+    (rowKey: string, colName: string): CellValue => {
+      if (rowKey.startsWith('base:')) {
+        const rIdx = Number(rowKey.slice(5));
+        const dirtyKey = `${rIdx}:${colName}`;
+        if (Object.prototype.hasOwnProperty.call(dirtyCells, dirtyKey)) {
+          return dirtyCells[dirtyKey];
+        }
+        const colIdx = cols.findIndex((c) => c.name === colName);
+        return colIdx >= 0 ? (baseRows[rIdx]?.[colIdx] ?? null) : null;
       }
-      blank[col.name] = '';
-    }
-    const newRowIdx = (result?.rows.length ?? 0) + insertedRows.length;
-    const firstEditableCol =
-      cols.find((col) => !(col.isPrimaryKey && col.dataType.toUpperCase().includes('INT'))) ??
-      cols[0];
-    setInsertedRows((prev) => [...prev, blank]);
-    if (firstEditableCol) {
-      startInlineEdit(newRowIdx, firstEditableCol.name, blank[firstEditableCol.name] ?? '');
-    }
-    setInsertedScrollTick((n) => n + 1);
-  };
-
-  const handleDeleteSelected = () => {
-    if (selectedRows.size === 0) return;
-    const baseLen = result?.rows.length ?? 0;
-    const nextDeleted = new Set(deletedRowIndices);
-    const insIndicesToRemove = new Set<number>();
-
-    for (const rIdx of selectedRows) {
-      if (rIdx < baseLen) {
-        if (nextDeleted.has(rIdx)) nextDeleted.delete(rIdx);
-        else nextDeleted.add(rIdx);
-      } else {
-        insIndicesToRemove.add(rIdx - baseLen);
+      if (rowKey.startsWith('ins:')) {
+        const insId = Number(rowKey.slice(4));
+        const insEntry = insertedRows.find((r) => r.id === insId);
+        return insEntry?.values[colName] ?? null;
       }
-    }
-    setDeletedRowIndices(nextDeleted);
-    if (insIndicesToRemove.size > 0) {
-      setInsertedRows((prev) => prev.filter((_, idx) => !insIndicesToRemove.has(idx)));
-    }
-    setSelectedRows(new Set());
-  };
-
-  const handleDiscardAll = () => {
-    setDirtyCells({});
-    setInsertedRows([]);
-    setDeletedRowIndices(new Set());
-    setEditing(null);
-  };
+      return null;
+    },
+    [dirtyCells, cols, baseRows, insertedRows],
+  );
 
   const commitInlineEdit = (
-    rowIdx: number,
+    rowKey: string,
     colName: string,
     draft: string,
     asNull: boolean,
   ) => {
-    const baseLen = result?.rows.length ?? 0;
-    const cols = result?.columns ?? [];
+    const isBase = rowKey.startsWith('base:');
+    const rIdx = isBase ? Number(rowKey.slice(5)) : -1;
     const colIdx = cols.findIndex((c) => c.name === colName);
-    const origVal = rowIdx < baseLen && colIdx >= 0 ? result?.rows[rowIdx]?.[colIdx] : undefined;
+    const origVal = isBase && colIdx >= 0 ? baseRows[rIdx]?.[colIdx] : undefined;
+    const refVal = isBase ? origVal : getCellValueForRow(rowKey, colName);
 
     let parsed: CellValue = asNull ? null : draft;
-    if (!asNull && typeof origVal === 'number' && draft.trim() !== '' && !Number.isNaN(Number(draft))) {
+    if (!asNull && typeof refVal === 'number' && draft.trim() !== '' && !Number.isNaN(Number(draft))) {
       parsed = Number(draft);
     }
 
-    if (rowIdx < baseLen) {
-      const key = `${rowIdx}:${colName}`;
+    if (isBase && !Number.isNaN(rIdx)) {
+      const key = `${rIdx}:${colName}`;
       setDirtyCells((prev) => {
         const next = { ...prev };
         if (parsed === origVal) {
@@ -503,19 +559,21 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         }
         return next;
       });
-    } else {
-      const insIdx = rowIdx - baseLen;
+    } else if (rowKey.startsWith('ins:')) {
+      const insId = Number(rowKey.slice(4));
       setInsertedRows((prev) =>
-        prev.map((row, idx) => (idx === insIdx ? { ...row, [colName]: parsed } : row)),
+        prev.map((row) =>
+          row.id === insId ? { ...row, values: { ...row.values, [colName]: parsed } } : row,
+        ),
       );
     }
     setEditing(null);
   };
 
-  const startInlineEdit = (rowIdx: number, colName: string, currentVal: CellValue) => {
+  const startInlineEdit = (rowKey: string, colName: string, currentVal: CellValue) => {
     editCancelledRef.current = false;
     setEditing({
-      rowIdx,
+      rowKey,
       colName,
       draft: currentVal === null || currentVal === undefined ? '' : displayCell(currentVal),
       isNull: currentVal === null,
@@ -523,13 +581,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   };
 
   const openDetailModal = (
-    rowIdx: number,
+    rowKey: string,
     colName: string,
     dataType: string | undefined,
     value: CellValue,
   ) => {
     setCellDetail({
-      rowIdx,
+      rowKey,
       colName,
       dataType,
       comment: colCommentMap.get(colName) ?? null,
@@ -537,10 +595,145 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     });
   };
 
-  const totalCount = result?.totalCount ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const cols = result?.columns ?? [];
-  const baseRows = result?.rows ?? [];
+  const handleAddRow = () => {
+    const blank: Record<string, CellValue> = {};
+    for (const col of cols) {
+      if (col.isPrimaryKey && col.dataType.toUpperCase().includes('INT')) {
+        continue; // allow auto-increment
+      }
+      blank[col.name] = '';
+    }
+    const newId = insSeqRef.current++;
+    const newRowKey = `ins:${newId}`;
+    const firstEditableCol =
+      cols.find((col) => !(col.isPrimaryKey && col.dataType.toUpperCase().includes('INT'))) ??
+      cols[0];
+    lastAddedInsIdRef.current = newId;
+    setInsertedRows((prev) => [...prev, { id: newId, values: blank, afterRowKey: null }]);
+    if (firstEditableCol) {
+      startInlineEdit(newRowKey, firstEditableCol.name, blank[firstEditableCol.name] ?? '');
+    }
+    setInsertedScrollTick((n) => n + 1);
+  };
+
+  const handleDuplicateSelected = useCallback(
+    (overrideKeys?: Set<string>) => {
+      const targetKeys = overrideKeys ?? selectedRows;
+      if (targetKeys.size === 0) return;
+
+      const runs: { anchorKey: string; clones: InsertedRowEntry[] }[] = [];
+      let currentRun: { anchorKey: string; clones: InsertedRowEntry[] } | null = null;
+
+      for (const item of displayRows) {
+        if (!targetKeys.has(item.rowKey)) {
+          if (currentRun) {
+            runs.push(currentRun);
+            currentRun = null;
+          }
+          continue;
+        }
+        const values: Record<string, CellValue> = {};
+        for (let i = 0; i < cols.length; i += 1) {
+          const col = cols[i];
+          if (item.kind === 'base') {
+            const dirtyKey = `${item.baseIdx}:${col.name}`;
+            values[col.name] = Object.prototype.hasOwnProperty.call(dirtyCells, dirtyKey)
+              ? dirtyCells[dirtyKey]
+              : (item.baseRow[i] ?? null);
+          } else if (Object.prototype.hasOwnProperty.call(item.entry.values, col.name)) {
+            values[col.name] = item.entry.values[col.name];
+          }
+        }
+        if (!currentRun) {
+          currentRun = { anchorKey: item.rowKey, clones: [] };
+        }
+        currentRun.anchorKey = item.rowKey;
+        const newId = insSeqRef.current++;
+        currentRun.clones.push({
+          id: newId,
+          values,
+          afterRowKey: '',
+        });
+      }
+      if (currentRun) {
+        runs.push(currentRun);
+      }
+      if (runs.length === 0) return;
+
+      const newEntries: InsertedRowEntry[] = [];
+      for (const run of runs) {
+        for (const clone of run.clones) {
+          newEntries.push({ ...clone, afterRowKey: run.anchorKey });
+        }
+      }
+
+      lastAddedInsIdRef.current = newEntries[newEntries.length - 1].id;
+      setInsertedRows((prev) => [...prev, ...newEntries]);
+      setSelectedRows(new Set(newEntries.map((e) => `ins:${e.id}`)));
+      lastSelectedRowPosRef.current = null;
+      setInsertedScrollTick((n) => n + 1);
+      onNotify(`已复制 ${newEntries.length} 行（绿色高亮行，可编辑后提交）`);
+    },
+    [selectedRows, displayRows, cols, dirtyCells, onNotify],
+  );
+
+  const handleDeleteSelected = () => {
+    if (selectedRows.size === 0) return;
+    const nextDeleted = new Set(deletedRowIndices);
+    const insIdsToRemove = new Set<number>();
+
+    for (const rowKey of selectedRows) {
+      if (rowKey.startsWith('base:')) {
+        const rIdx = Number(rowKey.slice(5));
+        if (!Number.isNaN(rIdx)) {
+          if (nextDeleted.has(rIdx)) nextDeleted.delete(rIdx);
+          else nextDeleted.add(rIdx);
+        }
+      } else if (rowKey.startsWith('ins:')) {
+        const insId = Number(rowKey.slice(4));
+        if (!Number.isNaN(insId)) insIdsToRemove.add(insId);
+      }
+    }
+    setDeletedRowIndices(nextDeleted);
+    if (insIdsToRemove.size > 0) {
+      setInsertedRows((prev) => {
+        const anchorLookup = new Map<string, string | null>();
+        for (const row of prev) {
+          anchorLookup.set(`ins:${row.id}`, row.afterRowKey);
+        }
+        const resolveAliveAnchor = (anchor: string | null): string | null => {
+          let cur = anchor;
+          const seen = new Set<string>();
+          while (cur && cur.startsWith('ins:')) {
+            const id = Number(cur.slice(4));
+            if (!insIdsToRemove.has(id) || seen.has(cur)) break;
+            seen.add(cur);
+            cur = anchorLookup.get(cur) ?? null;
+          }
+          return cur;
+        };
+        return prev
+          .filter((row) => !insIdsToRemove.has(row.id))
+          .map((row) =>
+            row.afterRowKey && row.afterRowKey.startsWith('ins:')
+              ? { ...row, afterRowKey: resolveAliveAnchor(row.afterRowKey) }
+              : row,
+          );
+      });
+    }
+    setSelectedRows(new Set());
+    lastSelectedRowPosRef.current = null;
+  };
+
+  const handleDiscardAll = () => {
+    setDirtyCells({});
+    setInsertedRows([]);
+    setDeletedRowIndices(new Set());
+    setSelectedRows(new Set());
+    lastSelectedRowPosRef.current = null;
+    lastAddedInsIdRef.current = null;
+    setEditing(null);
+  };
 
   const visibleCols = useMemo(() => {
     const mapped = cols.map((col, origIdx) => ({ col, origIdx }));
@@ -559,7 +752,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     resetColWidths: resetDataColWidths,
   } = useColumnResize(
     dataColKeys,
-    [42, 48],
+    [48],
     `${conn.id}:${database ?? ''}:${tableName}`,
   );
 
@@ -625,8 +818,44 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     };
   }, [rowCtxMenu]);
 
+  const handleRowClick = (
+    displayIdx: number,
+    rowKey: string,
+    e: React.MouseEvent<HTMLTableRowElement>,
+  ) => {
+    const isToggle = e.ctrlKey || e.metaKey;
+    const isRange = e.shiftKey;
+
+    if (isRange && lastSelectedRowPosRef.current !== null) {
+      const start = Math.min(lastSelectedRowPosRef.current, displayIdx);
+      const end = Math.max(lastSelectedRowPosRef.current, displayIdx);
+      const rangeSet = new Set<string>(isToggle ? selectedRows : []);
+      for (let i = start; i <= end; i += 1) {
+        const item = displayRows[i];
+        if (item) rangeSet.add(item.rowKey);
+      }
+      setSelectedRows(rangeSet);
+      return;
+    }
+
+    if (isToggle) {
+      setSelectedRows((prev) => {
+        const next = new Set(prev);
+        if (next.has(rowKey)) next.delete(rowKey);
+        else next.add(rowKey);
+        return next;
+      });
+      lastSelectedRowPosRef.current = displayIdx;
+      return;
+    }
+
+    setSelectedRows(new Set([rowKey]));
+    lastSelectedRowPosRef.current = displayIdx;
+  };
+
   const handleRowContextMenu = (
-    rowIdx: number,
+    displayIdx: number,
+    rowKey: string,
     colName: string,
     dataType: string | undefined,
     cell: CellValue,
@@ -634,17 +863,19 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   ) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!selectedRows.has(rowIdx)) {
-      setSelectedRows(new Set([rowIdx]));
+    if (!selectedRows.has(rowKey)) {
+      setSelectedRows(new Set([rowKey]));
+      lastSelectedRowPosRef.current = displayIdx;
     }
-    const menuW = 204;
-    const menuH = 290;
+    const menuW = 212;
+    const menuH = 330;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
     setRowCtxMenu({
       x,
       y,
-      rowIdx,
+      rowKey,
+      displayIdx,
       colName,
       dataType,
       comment: colCommentMap.get(colName) ?? null,
@@ -664,32 +895,27 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   };
 
   const copySelectedRows = async (kind: 'tsv' | 'json' | 'md' | 'insert') => {
-    const totalRowCount = baseRows.length + insertedRows.length;
-    const targetIndices =
+    const targetItems =
       selectedRows.size > 0
-        ? Array.from(selectedRows)
-            .filter((idx) => idx >= 0 && idx < totalRowCount)
-            .sort((a, b) => a - b)
-        : Array.from({ length: totalRowCount }, (_, idx) => idx);
+        ? displayRows.filter((item) => selectedRows.has(item.rowKey))
+        : displayRows;
 
-    if (targetIndices.length === 0 || visibleCols.length === 0) {
+    if (targetItems.length === 0 || visibleCols.length === 0) {
       onNotify('当前没有可复制的数据行', true);
       return;
     }
 
     const exportCols = visibleCols.map((v) => v.col);
-    const pickedRows: CellValue[][] = targetIndices.map((rowIdx) => {
-      if (rowIdx < baseRows.length) {
-        const rawRow = baseRows[rowIdx];
+    const pickedRows: CellValue[][] = targetItems.map((item) => {
+      if (item.kind === 'base') {
         return visibleCols.map(({ col, origIdx }) => {
-          const dirtyKey = `${rowIdx}:${col.name}`;
+          const dirtyKey = `${item.baseIdx}:${col.name}`;
           return Object.prototype.hasOwnProperty.call(dirtyCells, dirtyKey)
             ? dirtyCells[dirtyKey]
-            : rawRow[origIdx];
+            : item.baseRow[origIdx];
         });
       }
-      const insRow = insertedRows[rowIdx - baseRows.length] ?? {};
-      return visibleCols.map(({ col }) => insRow[col.name] ?? null);
+      return visibleCols.map(({ col }) => item.entry.values[col.name] ?? null);
     });
 
     let text = '';
@@ -759,13 +985,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   };
 
   const renderCellEditor = (
-    rowIdx: number,
+    rowKey: string,
     colName: string,
     dataType: string | undefined,
     allowNullBtn: boolean,
     isLastCol = false,
   ) => {
-    if (!editing || editing.rowIdx !== rowIdx || editing.colName !== colName) return null;
+    if (!editing || editing.rowKey !== rowKey || editing.colName !== colName) return null;
     return (
       <div
         className="cell-editor-overlay"
@@ -773,6 +999,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           minWidth: 'max(calc(100% + 2px), 170px)',
           ...(isLastCol ? { left: 'auto', right: '-1px' } : {}),
         }}
+        onClick={(e) => e.stopPropagation()}
       >
         <input
           autoFocus
@@ -784,29 +1011,20 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              commitInlineEdit(rowIdx, colName, editing.draft, editing.isNull);
+              commitInlineEdit(rowKey, colName, editing.draft, editing.isNull);
             } else if (e.key === 'Escape') {
               editCancelledRef.current = true;
               setEditing(null);
             } else if (e.key === 'Tab') {
               e.preventDefault();
               tabNavigatingRef.current = true;
-              commitInlineEdit(rowIdx, colName, editing.draft, editing.isNull);
+              commitInlineEdit(rowKey, colName, editing.draft, editing.isNull);
               const curIdx = visibleCols.findIndex(({ col }) => col.name === colName);
               const nextIdx = e.shiftKey ? curIdx - 1 : curIdx + 1;
               if (nextIdx >= 0 && nextIdx < visibleCols.length) {
-                const { col: nextCol, origIdx: nextOrigIdx } = visibleCols[nextIdx];
-                const baseLen = result?.rows.length ?? 0;
-                let nextVal: CellValue;
-                if (rowIdx < baseLen) {
-                  const k = `${rowIdx}:${nextCol.name}`;
-                  nextVal = Object.prototype.hasOwnProperty.call(dirtyCells, k)
-                    ? dirtyCells[k]
-                    : (result?.rows[rowIdx]?.[nextOrigIdx] ?? null);
-                } else {
-                  nextVal = insertedRows[rowIdx - baseLen]?.[nextCol.name] ?? null;
-                }
-                startInlineEdit(rowIdx, nextCol.name, nextVal);
+                const { col: nextCol } = visibleCols[nextIdx];
+                const nextVal = getCellValueForRow(rowKey, nextCol.name);
+                startInlineEdit(rowKey, nextCol.name, nextVal);
               }
               requestAnimationFrame(() => {
                 tabNavigatingRef.current = false;
@@ -815,7 +1033,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           }}
           onBlur={() => {
             if (editCancelledRef.current || tabNavigatingRef.current) return;
-            commitInlineEdit(rowIdx, colName, editing.draft, editing.isNull);
+            commitInlineEdit(rowKey, colName, editing.draft, editing.isNull);
           }}
           className="flex-1 min-w-0 w-0 h-full bg-transparent border-0 outline-none font-mono text-[13px]"
           style={{ color: 'var(--text-primary)' }}
@@ -825,7 +1043,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             type="button"
             onMouseDown={(e) => {
               e.preventDefault();
-              commitInlineEdit(rowIdx, colName, '', true);
+              commitInlineEdit(rowKey, colName, '', true);
             }}
             className="px-1.5 py-0.5 rounded text-xs font-mono border cursor-pointer shrink-0"
             style={{ borderColor: 'var(--border-color)', background: 'var(--surface-hover)' }}
@@ -841,7 +1059,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             const valToEdit: CellValue = editing.isNull ? null : editing.draft;
             editCancelledRef.current = true;
             setEditing(null);
-            openDetailModal(rowIdx, colName, dataType, valToEdit);
+            openDetailModal(rowKey, colName, dataType, valToEdit);
           }}
           className="p-1 rounded border cursor-pointer shrink-0 hover:opacity-85"
           style={{ borderColor: 'var(--border-color)', background: 'var(--surface-hover)' }}
@@ -1015,6 +1233,21 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 
           <button
             type="button"
+            disabled={selectedRows.size === 0}
+            onClick={() => handleDuplicateSelected()}
+            className="btn-ferro shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+            title={
+              selectedRows.size > 0
+                ? `复制选中的 ${selectedRows.size} 行并插入到下方`
+                : '请先单击或 Ctrl/Shift 多选需要复制的行'
+            }
+          >
+            <CopyPlus size={13} />
+            <span>{selectedRows.size > 1 ? `复制 (${selectedRows.size})` : '复制'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenDesigner}
             className="btn-ferro shrink-0"
             title="设计表结构"
@@ -1044,7 +1277,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         >
           {dataColWidths && (
             <colgroup>
-              <col style={{ width: 42 }} />
               <col style={{ width: 48 }} />
               {visibleCols.map(({ col }) => (
                 <col key={col.name} style={{ width: `${dataColWidths[col.name] ?? 150}px` }} />
@@ -1053,25 +1285,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           )}
           <thead>
             <tr>
-              <th style={{ width: 42, textAlign: 'center' }}>
-                <input
-                  type="checkbox"
-                  checked={
-                    baseRows.length + insertedRows.length > 0 &&
-                    selectedRows.size === baseRows.length + insertedRows.length
-                  }
-                  onChange={(e) => {
-                    if (e.target.checked) {
-                      const all = new Set<number>();
-                      for (let i = 0; i < baseRows.length + insertedRows.length; i++) all.add(i);
-                      setSelectedRows(all);
-                    } else {
-                      setSelectedRows(new Set());
-                    }
-                  }}
-                  className="cursor-pointer"
-                />
-              </th>
               <th style={{ width: 48, textAlign: 'center' }}>#</th>
               {visibleCols.map(({ col }) => {
                 const colComment = colCommentMap.get(col.name);
@@ -1144,121 +1357,120 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           </thead>
 
           <tbody>
-            {baseRows.map((row, rIdx) => {
-              const isDeleted = deletedRowIndices.has(rIdx);
-              return (
-                <tr key={`row-${rIdx}`} className={isDeleted ? 'row-deleted' : ''}>
-                  <td className="text-center" style={{ background: 'var(--island-bg)' }}>
-                    <input
-                      type="checkbox"
-                      checked={selectedRows.has(rIdx)}
-                      onChange={() => {
-                        setSelectedRows((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(rIdx)) next.delete(rIdx);
-                          else next.add(rIdx);
-                          return next;
-                        });
-                      }}
-                      className="cursor-pointer"
-                    />
-                  </td>
-                  <td
-                    className="mono-num text-center"
-                    style={{ color: 'var(--text-muted)', background: 'var(--island-bg)' }}
-                    onContextMenu={(e) => {
-                      const firstCol = visibleCols[0];
-                      const firstKey = firstCol ? `${rIdx}:${firstCol.col.name}` : '';
-                      const firstVal =
-                        firstCol && Object.prototype.hasOwnProperty.call(dirtyCells, firstKey)
-                          ? dirtyCells[firstKey]
-                          : firstCol
-                            ? row[firstCol.origIdx]
-                            : null;
-                      handleRowContextMenu(
-                        rIdx,
-                        firstCol?.col.name ?? '#',
-                        firstCol?.col.dataType,
-                        firstVal ?? null,
-                        e,
-                      );
-                    }}
+            {displayRows.map((item, displayIdx) => {
+              const isSelected = selectedRows.has(item.rowKey);
+
+              if (item.kind === 'base') {
+                const rIdx = item.baseIdx;
+                const row = item.baseRow;
+                const isDeleted = deletedRowIndices.has(rIdx);
+                return (
+                  <tr
+                    key={item.rowKey}
+                    className={isDeleted ? 'row-deleted' : ''}
+                    onClick={(e) => handleRowClick(displayIdx, item.rowKey, e)}
                   >
-                    {(page - 1) * pageSize + rIdx + 1}
-                  </td>
+                    <td
+                      className="mono-num text-center select-none cursor-pointer"
+                      style={{
+                        color: isSelected ? 'var(--accent)' : 'var(--text-muted)',
+                        background: isSelected ? 'var(--accent-soft)' : 'var(--island-bg)',
+                        fontWeight: isSelected ? 600 : undefined,
+                      }}
+                      onContextMenu={(e) => {
+                        const firstCol = visibleCols[0];
+                        const firstKey = firstCol ? `${rIdx}:${firstCol.col.name}` : '';
+                        const firstVal =
+                          firstCol && Object.prototype.hasOwnProperty.call(dirtyCells, firstKey)
+                            ? dirtyCells[firstKey]
+                            : firstCol
+                              ? row[firstCol.origIdx]
+                              : null;
+                        handleRowContextMenu(
+                          displayIdx,
+                          item.rowKey,
+                          firstCol?.col.name ?? '#',
+                          firstCol?.col.dataType,
+                          firstVal ?? null,
+                          e,
+                        );
+                      }}
+                    >
+                      {(page - 1) * pageSize + rIdx + 1}
+                    </td>
 
-                  {visibleCols.map(({ col, origIdx }, visIdx) => {
-                    const key = `${rIdx}:${col.name}`;
-                    const hasDirty = Object.prototype.hasOwnProperty.call(dirtyCells, key);
-                    const cellVal = hasDirty ? dirtyCells[key] : row[origIdx];
-                    const isEditing =
-                      editing?.rowIdx === rIdx && editing?.colName === col.name;
+                    {visibleCols.map(({ col, origIdx }, visIdx) => {
+                      const key = `${rIdx}:${col.name}`;
+                      const hasDirty = Object.prototype.hasOwnProperty.call(dirtyCells, key);
+                      const cellVal = hasDirty ? dirtyCells[key] : row[origIdx];
+                      const isEditing =
+                        editing?.rowKey === item.rowKey && editing?.colName === col.name;
 
-                    return (
-                      <td
-                        key={col.name}
-                        className={`${typeof cellVal === 'number' ? 'mono-num' : ''} ${
-                          hasDirty ? 'cell-dirty' : ''
-                        } ${isEditing ? 'cell-editing' : ''}`}
-                        style={{
-                          color: cellVal === null ? 'var(--text-muted)' : 'var(--text-primary)',
-                          fontStyle: cellVal === null ? 'italic' : 'normal',
-                        }}
-                        title="双击编辑 · 右键复制 / 查看详情"
-                        onContextMenu={(e) => {
-                          if (isEditing) return;
-                          handleRowContextMenu(rIdx, col.name, col.dataType, cellVal, e);
-                        }}
-                        onDoubleClick={() => startInlineEdit(rIdx, col.name, cellVal)}
-                      >
-                        <span className={isEditing ? 'invisible' : undefined}>
-                          {displayCell(cellVal)}
-                        </span>
-                        {renderCellEditor(
-                          rIdx,
-                          col.name,
-                          col.dataType,
-                          true,
-                          visIdx === visibleCols.length - 1,
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
+                      return (
+                        <td
+                          key={col.name}
+                          className={`cursor-pointer select-none ${
+                            typeof cellVal === 'number' ? 'mono-num' : ''
+                          } ${hasDirty ? 'cell-dirty' : ''} ${isEditing ? 'cell-editing' : ''}`}
+                          style={{
+                            color: cellVal === null ? 'var(--text-muted)' : 'var(--text-primary)',
+                            fontStyle: cellVal === null ? 'italic' : 'normal',
+                            background:
+                              isSelected && !isDeleted && !hasDirty
+                                ? 'var(--accent-soft)'
+                                : undefined,
+                          }}
+                          title="单击选行 · Ctrl/Shift 多选 · 双击编辑 · 右键菜单"
+                          onContextMenu={(e) => {
+                            if (isEditing) return;
+                            handleRowContextMenu(
+                              displayIdx,
+                              item.rowKey,
+                              col.name,
+                              col.dataType,
+                              cellVal,
+                              e,
+                            );
+                          }}
+                          onDoubleClick={() => startInlineEdit(item.rowKey, col.name, cellVal)}
+                        >
+                          <span className={isEditing ? 'invisible' : undefined}>
+                            {displayCell(cellVal)}
+                          </span>
+                          {renderCellEditor(
+                            item.rowKey,
+                            col.name,
+                            col.dataType,
+                            true,
+                            visIdx === visibleCols.length - 1,
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              }
 
-            {insertedRows.map((insRow, insIdx) => {
-              const rIdx = baseRows.length + insIdx;
+              const insRow = item.entry.values;
               return (
                 <tr
-                  key={`ins-${insIdx}`}
-                  ref={insIdx === insertedRows.length - 1 ? lastInsertedRowRef : undefined}
+                  key={item.rowKey}
+                  ref={item.entry.id === lastAddedInsIdRef.current ? lastInsertedRowRef : undefined}
                   className="row-inserted"
+                  onClick={(e) => handleRowClick(displayIdx, item.rowKey, e)}
                 >
-                  <td className="text-center" style={{ background: 'var(--island-bg)' }}>
-                    <input
-                      type="checkbox"
-                      checked={selectedRows.has(rIdx)}
-                      onChange={() => {
-                        setSelectedRows((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(rIdx)) next.delete(rIdx);
-                          else next.add(rIdx);
-                          return next;
-                        });
-                      }}
-                      className="cursor-pointer"
-                    />
-                  </td>
                   <td
-                    className="mono-num text-center font-bold"
-                    style={{ color: 'var(--success)', background: 'var(--island-bg)' }}
+                    className="mono-num text-center font-bold select-none cursor-pointer"
+                    style={{
+                      color: 'var(--success)',
+                      boxShadow: isSelected ? 'inset 3px 0 0 var(--accent)' : undefined,
+                    }}
                     onContextMenu={(e) => {
                       const firstCol = visibleCols[0];
                       const firstVal = firstCol ? insRow[firstCol.col.name] ?? null : null;
                       handleRowContextMenu(
-                        rIdx,
+                        displayIdx,
+                        item.rowKey,
                         firstCol?.col.name ?? '#',
                         firstCol?.col.dataType,
                         firstVal,
@@ -1271,23 +1483,36 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                   {visibleCols.map(({ col }, visIdx) => {
                     const val = insRow[col.name] ?? null;
                     const isEditing =
-                      editing?.rowIdx === rIdx && editing?.colName === col.name;
+                      editing?.rowKey === item.rowKey && editing?.colName === col.name;
                     return (
                       <td
                         key={col.name}
-                        className={isEditing ? 'cell-editing' : undefined}
-                        title="双击编辑 · 右键复制 / 查看详情"
+                        className={`cursor-pointer select-none ${
+                          typeof val === 'number' ? 'mono-num' : ''
+                        } ${isEditing ? 'cell-editing' : ''}`}
+                        style={{
+                          color: val === null ? 'var(--text-muted)' : 'var(--text-primary)',
+                          fontStyle: val === null ? 'italic' : 'normal',
+                        }}
+                        title="单击选行 · Ctrl/Shift 多选 · 双击编辑 · 右键菜单"
                         onContextMenu={(e) => {
                           if (isEditing) return;
-                          handleRowContextMenu(rIdx, col.name, col.dataType, val, e);
+                          handleRowContextMenu(
+                            displayIdx,
+                            item.rowKey,
+                            col.name,
+                            col.dataType,
+                            val,
+                            e,
+                          );
                         }}
-                        onDoubleClick={() => startInlineEdit(rIdx, col.name, val)}
+                        onDoubleClick={() => startInlineEdit(item.rowKey, col.name, val)}
                       >
                         <span className={isEditing ? 'invisible' : undefined}>
                           {displayCell(val)}
                         </span>
                         {renderCellEditor(
-                          rIdx,
+                          item.rowKey,
                           col.name,
                           col.dataType,
                           true,
@@ -1300,10 +1525,10 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               );
             })}
 
-            {!loading && baseRows.length === 0 && insertedRows.length === 0 && (
+            {!loading && displayRows.length === 0 && (
               <tr>
                 <td
-                  colSpan={Math.max(3, visibleCols.length + 2)}
+                  colSpan={Math.max(2, visibleCols.length + 1)}
                   className="text-center py-10"
                   style={{ color: 'var(--text-muted)' }}
                 >
@@ -1573,14 +1798,30 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                const { rowIdx, colName, dataType, comment, cell } = rowCtxMenu;
+                const { rowKey, colName, dataType, comment, cell } = rowCtxMenu;
                 setRowCtxMenu(null);
-                setCellDetail({ rowIdx, colName, dataType, comment, value: cell });
+                setCellDetail({ rowKey, colName, dataType, comment, value: cell });
               }}
               className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
             >
               <Maximize2 size={12} style={{ color: 'var(--text-secondary)' }} />
               <span>查看 / 编辑单元格详情</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const keysToDup =
+                  selectedRows.size > 0 && selectedRows.has(rowCtxMenu.rowKey)
+                    ? new Set(selectedRows)
+                    : new Set([rowCtxMenu.rowKey]);
+                setRowCtxMenu(null);
+                handleDuplicateSelected(keysToDup);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <CopyPlus size={12} style={{ color: 'var(--success)' }} />
+              <span>{selectedRows.size > 1 ? `复制行 (${selectedRows.size} 行)` : '复制行'}</span>
             </button>
 
             <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
@@ -1639,16 +1880,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               type="button"
               onClick={() => {
                 setRowCtxMenu(null);
-                const all = new Set<number>();
-                for (let i = 0; i < baseRows.length + insertedRows.length; i += 1) {
-                  all.add(i);
-                }
-                setSelectedRows(all);
+                setSelectedRows(new Set(displayRows.map((d) => d.rowKey)));
+                lastSelectedRowPosRef.current = displayRows.length > 0 ? 0 : null;
               }}
               className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
             >
               <CheckSquare size={12} style={{ color: 'var(--text-secondary)' }} />
-              <span>全选本页 ({baseRows.length + insertedRows.length})</span>
+              <span>全选本页 ({displayRows.length})</span>
             </button>
 
             <button
@@ -1656,6 +1894,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               onClick={() => {
                 setRowCtxMenu(null);
                 setSelectedRows(new Set());
+                lastSelectedRowPosRef.current = null;
               }}
               className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
               style={{ color: 'var(--text-muted)' }}
@@ -1677,7 +1916,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         onClose={() => setCellDetail(null)}
         onApply={(val, asNull) => {
           if (!cellDetail) return;
-          commitInlineEdit(cellDetail.rowIdx, cellDetail.colName, val, asNull);
+          commitInlineEdit(cellDetail.rowKey, cellDetail.colName, val, asNull);
           setCellDetail(null);
         }}
         onNotify={onNotify}
