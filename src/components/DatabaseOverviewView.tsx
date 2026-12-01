@@ -23,6 +23,7 @@ import { DriverBadge } from './DriverBadge';
 
 interface DatabaseOverviewViewProps {
   tabId: string;
+  isActive?: boolean;
   conn: ConnectionConfig;
   database: string;
   dbNode?: DatabaseNode;
@@ -43,6 +44,7 @@ interface DatabaseOverviewViewProps {
 
 export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   tabId,
+  isActive = true,
   conn,
   database,
   dbNode,
@@ -76,10 +78,19 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   }, [initialKindFilter]);
 
   useEffect(() => {
-    if (!selectedTable) return;
+    if (!isActive || !selectedTable) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || document.querySelector('.fixed.inset-0.z-50')) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.cm-editor')))
+      ) {
         return;
       }
       if (e.key === 'Enter') {
@@ -92,7 +103,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedTable, onOpenTableData, onRenameTable]);
+  }, [isActive, selectedTable, onOpenTableData, onRenameTable]);
 
   useEffect(() => {
     if (dbNode && dbNode.tablesLoaded === false && !isLoadingTables) {

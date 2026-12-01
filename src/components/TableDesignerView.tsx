@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Edit3, FileCode2, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Copy, Edit3, FileCode2, Play, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { FerroCombobox, type FerroComboboxOption } from './FerroCombobox';
@@ -132,8 +132,13 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
   const [fullCreateSource, setFullCreateSource] = useState<'native' | 'generated'>('generated');
   const [loadingFullDdl, setLoadingFullDdl] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [fieldSearch, setFieldSearch] = useState('');
   const [ddlHeight, setDdlHeight] = useState(192);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setFieldSearch('');
+  }, [conn.id, database, tableName]);
 
   useEffect(() => {
     if (!isNewTable) {
@@ -337,11 +342,25 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
 
   const typeOptions = DEFAULT_TYPES[conn.driver] ?? DEFAULT_TYPES.mysql;
 
+  const filteredColumns = useMemo(() => {
+    const q = fieldSearch.trim().toLowerCase();
+    const indexed = columns.map((col, origIdx) => ({ col, origIdx }));
+    if (!q) return indexed;
+    return indexed.filter(
+      ({ col }) =>
+        col.name.toLowerCase().includes(q) ||
+        col.dataType.toLowerCase().includes(q) ||
+        (col.comment ?? '').toLowerCase().includes(q) ||
+        (col.defaultValue ?? '').toLowerCase().includes(q),
+    );
+  }, [columns, fieldSearch]);
+
   const updateCol = (idx: number, patch: Partial<ColumnDef>) => {
     setColumns((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
   };
 
   const addColumn = () => {
+    setFieldSearch('');
     setColumns((prev) => [
       ...prev,
       {
@@ -489,12 +508,44 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {subTab === 'columns' && (
-            <button type="button" onClick={addColumn} className="btn-ferro">
-              <Plus size={13} />
-              <span>添加字段</span>
-            </button>
+            <>
+              <div className="relative flex items-center">
+                <Search
+                  size={13}
+                  className="absolute left-2.5 pointer-events-none"
+                  style={{ color: 'var(--text-muted)' }}
+                />
+                <input
+                  type="text"
+                  value={fieldSearch}
+                  onChange={(e) => setFieldSearch(e.target.value)}
+                  placeholder="搜索字段名 / 类型 / 注释..."
+                  className="input-ferro pl-7 pr-6 w-52 text-xs"
+                />
+                {fieldSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setFieldSearch('')}
+                    className="absolute right-2 opacity-65 hover:opacity-100 cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="清空搜索"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+              {fieldSearch.trim() && (
+                <span className="mono-num text-[11px]" style={{ color: 'var(--accent)' }}>
+                  匹配 {filteredColumns.length} / {columns.length}
+                </span>
+              )}
+              <button type="button" onClick={addColumn} className="btn-ferro">
+                <Plus size={13} />
+                <span>添加字段</span>
+              </button>
+            </>
           )}
           {subTab === 'indexes' && (
             <button type="button" onClick={addIndex} className="btn-ferro">
@@ -555,13 +606,13 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {columns.map((col, idx) => (
-                  <tr key={idx}>
+                {filteredColumns.map(({ col, origIdx }) => (
+                  <tr key={origIdx}>
                     <td>
                       <input
                         type="text"
                         value={col.name}
-                        onChange={(e) => updateCol(idx, { name: e.target.value })}
+                        onChange={(e) => updateCol(origIdx, { name: e.target.value })}
                         className="input-ferro font-mono w-36 py-1"
                       />
                     </td>
@@ -569,7 +620,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                       <FerroCombobox
                         value={col.dataType}
                         options={typeOptions}
-                        onChange={(val) => updateCol(idx, { dataType: val })}
+                        onChange={(val) => updateCol(origIdx, { dataType: val })}
                         uppercase
                         mono
                         compact
@@ -583,7 +634,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                         type="text"
                         value={col.length ?? ''}
                         placeholder="如 128"
-                        onChange={(e) => updateCol(idx, { length: e.target.value || null })}
+                        onChange={(e) => updateCol(origIdx, { length: e.target.value || null })}
                         className="input-ferro font-mono w-24 py-1"
                       />
                     </td>
@@ -591,7 +642,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                       <input
                         type="checkbox"
                         checked={col.nullable}
-                        onChange={(e) => updateCol(idx, { nullable: e.target.checked })}
+                        onChange={(e) => updateCol(origIdx, { nullable: e.target.checked })}
                         className="cursor-pointer"
                       />
                     </td>
@@ -599,7 +650,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                       <input
                         type="checkbox"
                         checked={col.isPrimaryKey}
-                        onChange={(e) => updateCol(idx, { isPrimaryKey: e.target.checked })}
+                        onChange={(e) => updateCol(origIdx, { isPrimaryKey: e.target.checked })}
                         className="cursor-pointer"
                       />
                     </td>
@@ -608,7 +659,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                         type="text"
                         value={col.defaultValue ?? ''}
                         placeholder="默认值"
-                        onChange={(e) => updateCol(idx, { defaultValue: e.target.value || null })}
+                        onChange={(e) => updateCol(origIdx, { defaultValue: e.target.value || null })}
                         className="input-ferro font-mono w-28 py-1"
                       />
                     </td>
@@ -618,14 +669,14 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                         value={col.comment ?? ''}
                         title={col.comment ?? ''}
                         placeholder="字段备注"
-                        onChange={(e) => updateCol(idx, { comment: e.target.value || null })}
+                        onChange={(e) => updateCol(origIdx, { comment: e.target.value || null })}
                         className="input-ferro w-56 py-1"
                       />
                     </td>
                     <td className="text-center">
                       <button
                         type="button"
-                        onClick={() => setColumns((prev) => prev.filter((_, i) => i !== idx))}
+                        onClick={() => setColumns((prev) => prev.filter((_, i) => i !== origIdx))}
                         className="p-1 rounded cursor-pointer"
                         style={{ color: 'var(--danger)' }}
                         title="删除字段"
@@ -635,6 +686,13 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                     </td>
                   </tr>
                 ))}
+                {columns.length > 0 && filteredColumns.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+                      未找到匹配「{fieldSearch.trim()}」的字段
+                    </td>
+                  </tr>
+                )}
                 {columns.length === 0 && (
                   <tr>
                     <td colSpan={8} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>

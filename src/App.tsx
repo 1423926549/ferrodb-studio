@@ -905,8 +905,18 @@ export const App: React.FC = () => {
         notify('请先选择或新建一个数据库连接', true);
         return;
       }
+      const currentTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+      const preferredDb =
+        database ??
+        (currentTab?.connectionId === conn.id && currentTab.database
+          ? currentTab.database
+          : undefined) ??
+        [...tabsRef.current]
+          .reverse()
+          .find((t) => t.connectionId === conn.id && t.database)?.database;
+
       if (conn.driver === 'redis') {
-        const dbName = database ?? trees[conn.id]?.databases?.[0]?.name ?? 'db0';
+        const dbName = preferredDb ?? trees[conn.id]?.databases?.[0]?.name ?? 'db0';
         openOrFocusTab({
           id: `redis:${conn.id}:${dbName}`,
           kind: 'redis',
@@ -918,7 +928,7 @@ export const App: React.FC = () => {
         return;
       }
       if (conn.driver === 'mongodb') {
-        const dbName = database ?? trees[conn.id]?.databases?.[0]?.name ?? 'admin';
+        const dbName = preferredDb ?? trees[conn.id]?.databases?.[0]?.name ?? 'admin';
         openOrFocusTab({
           id: `mongo-console:${conn.id}:${dbName}`,
           kind: 'mongo',
@@ -930,7 +940,7 @@ export const App: React.FC = () => {
         return;
       }
       const id = `sql:${conn.id}:${Date.now()}`;
-      const db = database ?? trees[conn.id]?.databases?.[0]?.name;
+      const db = preferredDb ?? trees[conn.id]?.databases?.[0]?.name;
       openOrFocusTab({
         id,
         kind: 'sql',
@@ -1683,6 +1693,7 @@ export const App: React.FC = () => {
                   {tab.kind === 'db-overview' && tab.database && (
                     <DatabaseOverviewView
                       tabId={tab.id}
+                      isActive={tab.id === activeTabId}
                       conn={tabConn}
                       database={tab.database}
                       dbNode={trees[tabConn.id]?.databases.find((d) => d.name === tab.database)}

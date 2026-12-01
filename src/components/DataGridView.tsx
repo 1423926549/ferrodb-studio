@@ -5,9 +5,11 @@ import {
   ArrowUp,
   ArrowUpRight,
   Check,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Columns3,
+  Copy,
   Maximize2,
   Plus,
   RefreshCw,
@@ -16,11 +18,19 @@ import {
   Square,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { api, formatSqlLiteralFrontend } from '../api/tauri';
 import { CellDetailModal } from './CellDetailModal';
 import { FerroSelect } from './FerroSelect';
 import { WhereFilterInput } from './WhereFilterInput';
+import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  formatRowsAsInsertSql,
+  formatRowsAsJson,
+  formatRowsAsMarkdown,
+  formatRowsAsTsv,
+} from '../utils/sqlFormatter';
 import { useColumnResize } from '../utils/useColumnResize';
 import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
@@ -114,10 +124,20 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [highlightedCol, setHighlightedCol] = useState<string | null>(null);
 
   const [cellDetail, setCellDetail] = useState<CellDetailState | null>(null);
+  const [rowCtxMenu, setRowCtxMenu] = useState<{
+    x: number;
+    y: number;
+    rowIdx: number;
+    colName: string;
+    dataType?: string;
+    comment?: string | null;
+    cell: CellValue;
+  } | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const colPickerBtnRef = useRef<HTMLButtonElement | null>(null);
   const colPickerMenuRef = useRef<HTMLDivElement | null>(null);
+  const rowCtxMenuRef = useRef<HTMLDivElement | null>(null);
 
   const editCancelledRef = useRef(false);
   const tabNavigatingRef = useRef(false);
@@ -133,6 +153,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     setColSearch('');
     setHighlightedCol(null);
     setCellDetail(null);
+    setRowCtxMenu(null);
   }, [tableKey]);
 
   const loadSchema = useCallback(async () => {
@@ -574,6 +595,122 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [colPickerOpen]);
+
+  useEffect(() => {
+    if (!rowCtxMenu) return;
+    const close = () => setRowCtxMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        rowCtxMenuRef.current &&
+        e.target instanceof Node &&
+        rowCtxMenuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [rowCtxMenu]);
+
+  const handleRowContextMenu = (
+    rowIdx: number,
+    colName: string,
+    dataType: string | undefined,
+    cell: CellValue,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selectedRows.has(rowIdx)) {
+      setSelectedRows(new Set([rowIdx]));
+    }
+    const menuW = 204;
+    const menuH = 290;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setRowCtxMenu({
+      x,
+      y,
+      rowIdx,
+      colName,
+      dataType,
+      comment: colCommentMap.get(colName) ?? null,
+      cell,
+    });
+  };
+
+  const copySingleCell = async (cell: CellValue) => {
+    const txt =
+      cell === null || cell === undefined
+        ? 'NULL'
+        : typeof cell === 'object'
+          ? JSON.stringify(cell, null, 2)
+          : String(cell);
+    const ok = await copyTextToClipboard(txt);
+    onNotify(ok ? '已复制单元格内容' : '复制失败，请检查剪贴板权限', !ok);
+  };
+
+  const copySelectedRows = async (kind: 'tsv' | 'json' | 'md' | 'insert') => {
+    const totalRowCount = baseRows.length + insertedRows.length;
+    const targetIndices =
+      selectedRows.size > 0
+        ? Array.from(selectedRows)
+            .filter((idx) => idx >= 0 && idx < totalRowCount)
+            .sort((a, b) => a - b)
+        : Array.from({ length: totalRowCount }, (_, idx) => idx);
+
+    if (targetIndices.length === 0 || visibleCols.length === 0) {
+      onNotify('当前没有可复制的数据行', true);
+      return;
+    }
+
+    const exportCols = visibleCols.map((v) => v.col);
+    const pickedRows: CellValue[][] = targetIndices.map((rowIdx) => {
+      if (rowIdx < baseRows.length) {
+        const rawRow = baseRows[rowIdx];
+        return visibleCols.map(({ col, origIdx }) => {
+          const dirtyKey = `${rowIdx}:${col.name}`;
+          return Object.prototype.hasOwnProperty.call(dirtyCells, dirtyKey)
+            ? dirtyCells[dirtyKey]
+            : rawRow[origIdx];
+        });
+      }
+      const insRow = insertedRows[rowIdx - baseRows.length] ?? {};
+      return visibleCols.map(({ col }) => insRow[col.name] ?? null);
+    });
+
+    let text = '';
+    if (kind === 'tsv') text = formatRowsAsTsv(exportCols, pickedRows);
+    else if (kind === 'json') text = formatRowsAsJson(exportCols, pickedRows);
+    else if (kind === 'md') text = formatRowsAsMarkdown(exportCols, pickedRows);
+    else text = formatRowsAsInsertSql(conn.driver, tableName, exportCols, pickedRows);
+
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      const labelMap = {
+        tsv: 'TSV 表格',
+        json: 'JSON',
+        md: 'Markdown 表格',
+        insert: 'INSERT SQL',
+      };
+      onNotify(`已复制 ${pickedRows.length} 行数据（${labelMap[kind]}）`);
+    } else {
+      onNotify('复制失败，请检查剪贴板权限', true);
+    }
+  };
 
   useEffect(() => {
     if (!highlightedCol) return;
@@ -1029,6 +1166,23 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                   <td
                     className="mono-num text-center"
                     style={{ color: 'var(--text-muted)', background: 'var(--island-bg)' }}
+                    onContextMenu={(e) => {
+                      const firstCol = visibleCols[0];
+                      const firstKey = firstCol ? `${rIdx}:${firstCol.col.name}` : '';
+                      const firstVal =
+                        firstCol && Object.prototype.hasOwnProperty.call(dirtyCells, firstKey)
+                          ? dirtyCells[firstKey]
+                          : firstCol
+                            ? row[firstCol.origIdx]
+                            : null;
+                      handleRowContextMenu(
+                        rIdx,
+                        firstCol?.col.name ?? '#',
+                        firstCol?.col.dataType,
+                        firstVal ?? null,
+                        e,
+                      );
+                    }}
                   >
                     {(page - 1) * pageSize + rIdx + 1}
                   </td>
@@ -1050,7 +1204,11 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                           color: cellVal === null ? 'var(--text-muted)' : 'var(--text-primary)',
                           fontStyle: cellVal === null ? 'italic' : 'normal',
                         }}
-                        title="双击编辑单元格"
+                        title="双击编辑 · 右键复制 / 查看详情"
+                        onContextMenu={(e) => {
+                          if (isEditing) return;
+                          handleRowContextMenu(rIdx, col.name, col.dataType, cellVal, e);
+                        }}
                         onDoubleClick={() => startInlineEdit(rIdx, col.name, cellVal)}
                       >
                         <span className={isEditing ? 'invisible' : undefined}>
@@ -1096,6 +1254,17 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                   <td
                     className="mono-num text-center font-bold"
                     style={{ color: 'var(--success)', background: 'var(--island-bg)' }}
+                    onContextMenu={(e) => {
+                      const firstCol = visibleCols[0];
+                      const firstVal = firstCol ? insRow[firstCol.col.name] ?? null : null;
+                      handleRowContextMenu(
+                        rIdx,
+                        firstCol?.col.name ?? '#',
+                        firstCol?.col.dataType,
+                        firstVal,
+                        e,
+                      );
+                    }}
                   >
                     +
                   </td>
@@ -1107,6 +1276,11 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                       <td
                         key={col.name}
                         className={isEditing ? 'cell-editing' : undefined}
+                        title="双击编辑 · 右键复制 / 查看详情"
+                        onContextMenu={(e) => {
+                          if (isEditing) return;
+                          handleRowContextMenu(rIdx, col.name, col.dataType, val, e);
+                        }}
                         onDoubleClick={() => startInlineEdit(rIdx, col.name, val)}
                       >
                         <span className={isEditing ? 'invisible' : undefined}>
@@ -1355,6 +1529,140 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                 全部显示
               </button>
             </div>
+          </div>,
+          portalTarget,
+        )}
+
+      {/* Data Grid Row Context Menu */}
+      {rowCtxMenu &&
+        createPortal(
+          <div
+            ref={rowCtxMenuRef}
+            className="fixed z-[160] min-w-[204px] py-1.5 rounded-xl border shadow-2xl text-xs select-none"
+            style={{
+              left: `${rowCtxMenu.x}px`,
+              top: `${rowCtxMenu.y}px`,
+              background: 'var(--island-bg)',
+              borderColor: 'var(--border-strong)',
+              backdropFilter: 'blur(18px)',
+              color: 'var(--text-primary)',
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div
+              className="px-3 py-1 text-[11px] border-b mb-1 flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+            >
+              <span>已选中 {Math.max(1, selectedRows.size)} 行</span>
+              <span className="font-mono truncate max-w-[96px]">{rowCtxMenu.colName}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const cell = rowCtxMenu.cell;
+                setRowCtxMenu(null);
+                void copySingleCell(cell);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--accent)' }} />
+              <span>复制单元格内容</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const { rowIdx, colName, dataType, comment, cell } = rowCtxMenu;
+                setRowCtxMenu(null);
+                setCellDetail({ rowIdx, colName, dataType, comment, value: cell });
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Maximize2 size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>查看 / 编辑单元格详情</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copySelectedRows('tsv');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--accent)' }} />
+              <span>复制为 TSV (Excel)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copySelectedRows('json');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 JSON</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copySelectedRows('md');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 Markdown 表格</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                void copySelectedRows('insert');
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <Copy size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>复制为 INSERT SQL</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                const all = new Set<number>();
+                for (let i = 0; i < baseRows.length + insertedRows.length; i += 1) {
+                  all.add(i);
+                }
+                setSelectedRows(all);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <CheckSquare size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>全选本页 ({baseRows.length + insertedRows.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRowCtxMenu(null);
+                setSelectedRows(new Set());
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X size={12} />
+              <span>取消选中</span>
+            </button>
           </div>,
           portalTarget,
         )}
