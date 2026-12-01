@@ -566,3 +566,44 @@ pub fn effective_host_port(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> 
         cfg.port.unwrap_or(default_port),
     )
 }
+
+pub fn is_tls_handshake_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Tls(_) => true,
+        sqlx::Error::Database(_) | sqlx::Error::PoolTimedOut => false,
+        _ => {
+            let lower = err.to_string().to_lowercase();
+            lower.contains("unknownprotocolversion")
+                || lower.contains("corrupt message")
+                || lower.contains("handshake")
+                || lower.contains("invalid content type")
+                || lower.contains("peer is incompatible")
+                || lower.contains("protocol version")
+                || lower.contains("rustls")
+                || lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tls_handshake_error;
+
+    #[test]
+    fn detects_rustls_unknown_protocol_version_io_error() {
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "received corrupt message of type UnknownProtocolVersion",
+        );
+        assert!(is_tls_handshake_error(&sqlx::Error::Io(io_err)));
+
+        let refused = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        );
+        assert!(!is_tls_handshake_error(&sqlx::Error::Io(refused)));
+        assert!(!is_tls_handshake_error(&sqlx::Error::PoolTimedOut));
+    }
+}

@@ -1,8 +1,8 @@
 use crate::ddl::{generate_create_table_sql, quote_ident};
 use crate::drivers::{
-    build_mutation_sql, effective_host_port, split_sql_statements, sql_preview_snippet,
-    statement_expects_result_set, strip_leading_sql_comments, QueryCancelContext, RowStreamSink,
-    ServerCancelHandle, SqlDatabaseDriver,
+    build_mutation_sql, effective_host_port, is_tls_handshake_error, split_sql_statements,
+    sql_preview_snippet, statement_expects_result_set, strip_leading_sql_comments,
+    QueryCancelContext, RowStreamSink, ServerCancelHandle, SqlDatabaseDriver,
 };
 use crate::models::{
     ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
@@ -40,18 +40,46 @@ impl MysqlDriver {
         if let Some(db) = cfg.database.as_deref().filter(|s| !s.trim().is_empty()) {
             opts = opts.database(db);
         }
-        opts = opts.ssl_mode(if cfg.use_tls {
-            MySqlSslMode::Required
-        } else {
-            MySqlSslMode::Preferred
-        });
 
-        let pool = MySqlPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect_with(opts)
-            .await
-            .with_context(|| format!("连接 MySQL {host}:{port} 失败"))?;
+        let pool_opts = || {
+            MySqlPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+        };
+
+        let pool = if cfg.use_tls {
+            let tls_opts = opts.ssl_mode(MySqlSslMode::Required);
+            match pool_opts().connect_with(tls_opts).await {
+                Ok(p) => p,
+                Err(err) if is_tls_handshake_error(&err) => {
+                    return Err(anyhow::Error::new(err)).with_context(|| {
+                        format!(
+                            "连接 MySQL {host}:{port} 失败（TLS 握手不兼容：目标服务可能仅支持旧版 TLS 1.0/1.1 或非标准 SSL，若在内网或 SSH 隧道中可关闭「启用 TLS」后重试）"
+                        )
+                    });
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err))
+                        .with_context(|| format!("连接 MySQL {host}:{port} 失败"));
+                }
+            }
+        } else {
+            let preferred_opts = opts.clone().ssl_mode(MySqlSslMode::Preferred);
+            match pool_opts().connect_with(preferred_opts).await {
+                Ok(p) => p,
+                Err(err) if is_tls_handshake_error(&err) => {
+                    let plain_opts = opts.ssl_mode(MySqlSslMode::Disabled);
+                    pool_opts()
+                        .connect_with(plain_opts)
+                        .await
+                        .with_context(|| format!("连接 MySQL {host}:{port} 失败"))?
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err))
+                        .with_context(|| format!("连接 MySQL {host}:{port} 失败"));
+                }
+            }
+        };
 
         Ok(Self {
             pool,
