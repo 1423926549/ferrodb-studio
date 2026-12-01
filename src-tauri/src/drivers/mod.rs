@@ -94,6 +94,14 @@ pub trait SqlDatabaseDriver: Send + Sync {
     async fn list_object_tree(&self, connection_id: &str) -> Result<ObjectTree>;
     async fn list_database_tables(&self, database: &str) -> Result<Vec<TableObject>>;
     async fn get_table_schema(&self, database: Option<&str>, table_name: &str) -> Result<TableSchema>;
+    async fn get_object_definition(
+        &self,
+        _database: Option<&str>,
+        _object_kind: &str,
+        _object_name: &str,
+    ) -> Result<String> {
+        anyhow::bail!("当前引擎暂不支持查看该对象定义")
+    }
     async fn fetch_table_page(&self, req: &PageQueryRequest) -> Result<QueryResult>;
     async fn fetch_table_page_cancellable(
         &self,
@@ -323,6 +331,69 @@ pub fn statement_expects_result_set(driver: DbDriver, stmt: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutineBlockKind {
+    Begin,
+    Case,
+}
+
+fn peek_next_ascii_word(bytes: &[u8], mut i: usize) -> Option<String> {
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            return std::str::from_utf8(&bytes[start..i])
+                .ok()
+                .map(|s| s.to_ascii_uppercase());
+        }
+        return None;
+    }
+    None
+}
+
+fn parse_delimiter_directive(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.len() <= 9 {
+        return None;
+    }
+    let prefix = trimmed.get(..9)?;
+    if !prefix.eq_ignore_ascii_case("DELIMITER") {
+        return None;
+    }
+    let after = &trimmed[9..];
+    if !after.chars().next()?.is_ascii_whitespace() {
+        return None;
+    }
+    let token = after.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
 pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -330,6 +401,7 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     let len = bytes.len();
     let mut i = 0usize;
 
+    let mut active_delim = String::from(";");
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
@@ -337,12 +409,85 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut in_block_comment = false;
     let mut dollar_tag: Option<&[u8]> = None;
 
+    let mut first_kw: Option<String> = None;
+    let mut prev_kw: Option<String> = None;
+    let mut is_routine_stmt = false;
+    let mut paren_depth = 0usize;
+    let mut block_stack: Vec<RoutineBlockKind> = Vec::new();
+
+    let reset_stmt_meta = |first_kw: &mut Option<String>,
+                           prev_kw: &mut Option<String>,
+                           is_routine_stmt: &mut bool,
+                           paren_depth: &mut usize,
+                           block_stack: &mut Vec<RoutineBlockKind>| {
+        *first_kw = None;
+        *prev_kw = None;
+        *is_routine_stmt = false;
+        *paren_depth = 0;
+        block_stack.clear();
+    };
+
     while i < len {
         if let Some(tag) = dollar_tag {
             if bytes[i..].starts_with(tag) {
                 cur.push_str(std::str::from_utf8(tag).unwrap_or("$$"));
                 i += tag.len();
                 dollar_tag = None;
+                continue;
+            }
+        }
+
+        if !in_single
+            && !in_double
+            && !in_backtick
+            && !in_line_comment
+            && !in_block_comment
+            && dollar_tag.is_none()
+            && (i == 0 || bytes[i - 1] == b'\n')
+            && strip_leading_sql_comments(DbDriver::Mysql, &cur).trim().is_empty()
+        {
+            let line_end = script[i..].find('\n').map(|pos| i + pos).unwrap_or(len);
+            if let Some(next_delim) = parse_delimiter_directive(&script[i..line_end]) {
+                active_delim = next_delim.to_string();
+                cur.clear();
+                reset_stmt_meta(
+                    &mut first_kw,
+                    &mut prev_kw,
+                    &mut is_routine_stmt,
+                    &mut paren_depth,
+                    &mut block_stack,
+                );
+                i = if line_end < len { line_end + 1 } else { len };
+                continue;
+            }
+        }
+
+        if !in_single
+            && !in_double
+            && !in_backtick
+            && !in_line_comment
+            && !in_block_comment
+            && dollar_tag.is_none()
+            && !active_delim.is_empty()
+            && bytes[i..].starts_with(active_delim.as_bytes())
+        {
+            let can_split = active_delim != ";" || block_stack.is_empty();
+            if can_split {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty()
+                    && !strip_leading_sql_comments(DbDriver::Sqlite, trimmed).is_empty()
+                {
+                    out.push(trimmed.to_string());
+                }
+                cur.clear();
+                reset_stmt_meta(
+                    &mut first_kw,
+                    &mut prev_kw,
+                    &mut is_routine_stmt,
+                    &mut paren_depth,
+                    &mut block_stack,
+                );
+                i += active_delim.len();
                 continue;
             }
         }
@@ -429,16 +574,78 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
             continue;
         }
 
-        if ch == ';' && !in_single && !in_double && !in_backtick {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty()
-                && !strip_leading_sql_comments(DbDriver::Sqlite, trimmed).is_empty()
-            {
-                out.push(trimmed.to_string());
+        if !in_single && !in_double && !in_backtick {
+            if ch == '(' {
+                paren_depth += 1;
+                prev_kw = None;
+                cur.push(ch);
+                i += ch_len;
+                continue;
             }
-            cur.clear();
-            i += 1;
-            continue;
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                prev_kw = None;
+                cur.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                let start = i;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                let tok = &script[start..i];
+                cur.push_str(tok);
+
+                let tok_upper = tok.to_ascii_uppercase();
+                if first_kw.is_none() {
+                    first_kw = Some(tok_upper.clone());
+                }
+                if paren_depth == 0
+                    && matches!(first_kw.as_deref(), Some("CREATE" | "ALTER"))
+                    && block_stack.is_empty()
+                    && matches!(
+                        tok_upper.as_str(),
+                        "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT"
+                    )
+                {
+                    is_routine_stmt = true;
+                }
+                if is_routine_stmt {
+                    if tok_upper == "BEGIN" {
+                        let next_w = peek_next_ascii_word(bytes, i);
+                        if !matches!(
+                            next_w.as_deref(),
+                            Some("TRANSACTION" | "TRAN" | "WORK")
+                        ) {
+                            block_stack.push(RoutineBlockKind::Begin);
+                        }
+                    } else if tok_upper == "CASE" {
+                        if prev_kw.as_deref() != Some("END") {
+                            block_stack.push(RoutineBlockKind::Case);
+                        }
+                    } else if tok_upper == "END" {
+                        let next_w = peek_next_ascii_word(bytes, i);
+                        if next_w.as_deref() == Some("CASE") {
+                            if block_stack.last() == Some(&RoutineBlockKind::Case) {
+                                block_stack.pop();
+                            }
+                        } else if !matches!(
+                            next_w.as_deref(),
+                            Some("IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR")
+                        ) {
+                            block_stack.pop();
+                        }
+                    }
+                }
+                prev_kw = Some(tok_upper);
+                continue;
+            }
+            if !ch.is_ascii_whitespace() {
+                prev_kw = None;
+            }
         }
 
         cur.push(ch);
@@ -589,7 +796,7 @@ pub fn is_tls_handshake_error(err: &sqlx::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_tls_handshake_error;
+    use super::{is_tls_handshake_error, split_sql_statements};
 
     #[test]
     fn detects_rustls_unknown_protocol_version_io_error() {
@@ -605,5 +812,45 @@ mod tests {
         );
         assert!(!is_tls_handshake_error(&sqlx::Error::Io(refused)));
         assert!(!is_tls_handshake_error(&sqlx::Error::PoolTimedOut));
+    }
+
+    #[test]
+    fn splits_mysql_delimiter_and_routine_blocks() {
+        let script = r#"
+-- header comment
+DELIMITER $$
+CREATE PROCEDURE demo_proc(IN p_id INT)
+BEGIN
+  SELECT CASE WHEN p_id > 0 THEN 1 ELSE 0 END;
+  IF p_id = 2 THEN
+    UPDATE users SET name = 'ok' WHERE id = p_id;
+  END IF;
+END
+$$
+DELIMITER ;
+SELECT 1;
+"#;
+        let stmts = split_sql_statements(script);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].starts_with("CREATE PROCEDURE demo_proc"));
+        assert_eq!(stmts[1], "SELECT 1");
+
+        let no_delim = r#"
+CREATE TRIGGER trg_demo AFTER INSERT ON orders
+FOR EACH ROW
+BEGIN
+  INSERT INTO audit_log(msg) VALUES ('x;y');
+  SET @n = 1;
+END;
+SELECT COUNT(*) FROM orders;
+"#;
+        let stmts2 = split_sql_statements(no_delim);
+        assert_eq!(stmts2.len(), 2);
+        assert!(stmts2[0].contains("INSERT INTO audit_log"));
+        assert_eq!(stmts2[1], "SELECT COUNT(*) FROM orders");
+
+        let tx_script = "BEGIN; SELECT 1; COMMIT;";
+        let stmts3 = split_sql_statements(tx_script);
+        assert_eq!(stmts3, vec!["BEGIN", "SELECT 1", "COMMIT"]);
     }
 }

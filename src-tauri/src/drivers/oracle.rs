@@ -463,6 +463,49 @@ impl SqlDatabaseDriver for OracleDriver {
             }
         }
 
+        if let Ok(proc_res) = conn
+            .query(
+                "SELECT OBJECT_NAME FROM ALL_OBJECTS \
+                 WHERE OWNER = :1 AND OBJECT_TYPE = 'PROCEDURE' \
+                 ORDER BY OBJECT_NAME",
+                &[schema.into()],
+            )
+            .await
+        {
+            for row in &proc_res.rows {
+                if let Some(name) = row.get_string(0) {
+                    tables.push(TableObject {
+                        name: name.to_string(),
+                        kind: "procedure".to_string(),
+                        row_estimate: None,
+                        comment: None,
+                    });
+                }
+            }
+        }
+
+        if let Ok(trg_res) = conn
+            .query(
+                "SELECT TRIGGER_NAME, TABLE_NAME FROM ALL_TRIGGERS \
+                 WHERE OWNER = :1 \
+                 ORDER BY TRIGGER_NAME",
+                &[schema.into()],
+            )
+            .await
+        {
+            for row in &trg_res.rows {
+                if let Some(name) = row.get_string(0) {
+                    let tbl = row.get_string(1).map(|t| format!("ON {t}"));
+                    tables.push(TableObject {
+                        name: name.to_string(),
+                        kind: "trigger".to_string(),
+                        row_estimate: None,
+                        comment: tbl,
+                    });
+                }
+            }
+        }
+
         Ok(tables)
     }
 
@@ -947,6 +990,40 @@ impl SqlDatabaseDriver for OracleDriver {
         }
         conn.commit().await?;
         Ok(affected)
+    }
+
+    async fn get_object_definition(
+        &self,
+        database: Option<&str>,
+        object_kind: &str,
+        object_name: &str,
+    ) -> Result<String> {
+        let ddl_type = match object_kind {
+            "procedure" => "PROCEDURE",
+            "trigger" => "TRIGGER",
+            "view" => "VIEW",
+            "table" => "TABLE",
+            other => anyhow::bail!("Oracle 暂不支持查看 {other} 定义"),
+        };
+        let (schema, obj) = self.split_schema_table(database, object_name);
+        let conn = self.conn.lock().await;
+        let res = conn
+            .query(
+                "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL",
+                &[ddl_type.into(), obj.into(), schema.into()],
+            )
+            .await?;
+        let col_type = res.columns.first().map(|c| c.oracle_type);
+        if let Some(row) = res.rows.first() {
+            let val = row.get(0).unwrap_or(&OracleValue::Null);
+            if let Value::String(s) = decode_oracle_cell(&conn, val, col_type).await {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Ok(format!("{trimmed}\n"));
+                }
+            }
+        }
+        anyhow::bail!("未找到 Oracle {ddl_type} {schema}.{obj} 的定义")
     }
 
     async fn close(&self) {

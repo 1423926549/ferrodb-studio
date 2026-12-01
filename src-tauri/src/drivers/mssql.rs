@@ -416,7 +416,7 @@ impl SqlDatabaseDriver for MssqlDriver {
             .into_first_result()
             .await?;
 
-        Ok(rows
+        let mut out: Vec<TableObject> = rows
             .into_iter()
             .filter_map(|r| {
                 let schema = r.try_get::<&str, _>(0).ok()??;
@@ -440,7 +440,79 @@ impl SqlDatabaseDriver for MssqlDriver {
                     comment,
                 })
             })
-            .collect())
+            .collect();
+
+        // Stored Procedures
+        if let Ok(stream) = c
+            .query(
+                "SELECT CAST(s.name AS NVARCHAR(256)), CAST(o.name AS NVARCHAR(256)), \
+                 CAST(ep.value AS NVARCHAR(4000)) \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON o.schema_id = s.schema_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = 'MS_Description' \
+                 WHERE o.type IN ('P', 'PC') AND o.is_ms_shipped = 0 \
+                 ORDER BY s.name, o.name",
+                &[],
+            )
+            .await
+        {
+            if let Ok(proc_rows) = stream.into_first_result().await {
+                for r in proc_rows {
+                    if let (Some(schema), Some(name)) = (
+                        r.try_get::<&str, _>(0).ok().flatten(),
+                        r.try_get::<&str, _>(1).ok().flatten(),
+                    ) {
+                        let comment = r
+                            .try_get::<&str, _>(2)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        out.push(TableObject {
+                            name: format!("{schema}.{name}"),
+                            kind: "procedure".to_string(),
+                            row_estimate: None,
+                            comment,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Triggers
+        if let Ok(stream) = c
+            .query(
+                "SELECT CAST(s.name AS NVARCHAR(256)), CAST(tr.name AS NVARCHAR(256)), \
+                 CAST(p.name AS NVARCHAR(256)) \
+                 FROM sys.triggers tr \
+                 JOIN sys.objects p ON tr.parent_id = p.object_id \
+                 JOIN sys.schemas s ON p.schema_id = s.schema_id \
+                 WHERE tr.is_ms_shipped = 0 \
+                 ORDER BY s.name, tr.name",
+                &[],
+            )
+            .await
+        {
+            if let Ok(trg_rows) = stream.into_first_result().await {
+                for r in trg_rows {
+                    if let (Some(schema), Some(name), Some(parent)) = (
+                        r.try_get::<&str, _>(0).ok().flatten(),
+                        r.try_get::<&str, _>(1).ok().flatten(),
+                        r.try_get::<&str, _>(2).ok().flatten(),
+                    ) {
+                        out.push(TableObject {
+                            name: format!("{schema}.{name}"),
+                            kind: "trigger".to_string(),
+                            row_estimate: None,
+                            comment: Some(format!("ON {schema}.{parent}")),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     async fn get_table_schema(&self, database: Option<&str>, table_name: &str) -> Result<TableSchema> {
@@ -893,6 +965,41 @@ impl SqlDatabaseDriver for MssqlDriver {
             affected += done.total();
         }
         Ok(affected)
+    }
+
+    async fn get_object_definition(
+        &self,
+        database: Option<&str>,
+        object_kind: &str,
+        object_name: &str,
+    ) -> Result<String> {
+        let target_db = self.resolve_db(database);
+        let (schema, obj) = self.split_schema_table(object_name);
+        let full_name = format!(
+            "{}.{}",
+            quote_ident(DbDriver::Mssql, schema),
+            quote_ident(DbDriver::Mssql, obj)
+        );
+        let mut c = self.client.lock().await;
+        if let Some(db) = target_db {
+            Self::use_db(&mut c, db).await?;
+        }
+        let rows = c
+            .query(
+                "SELECT CAST(OBJECT_DEFINITION(OBJECT_ID(@P1)) AS NVARCHAR(MAX))",
+                &[&full_name],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        let def = rows
+            .first()
+            .and_then(|r| r.try_get::<&str, _>(0).ok().flatten())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        def.ok_or_else(|| {
+            anyhow::anyhow!("未找到 {object_kind} {object_name} 的定义或当前账号无 VIEW DEFINITION 权限")
+        })
     }
 
     async fn close(&self) {}

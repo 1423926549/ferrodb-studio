@@ -2,7 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
-import { ArrowUpCircle, CheckCircle2, Download, RefreshCw, X } from 'lucide-react';
+import { ArrowUpCircle, Check, CheckCircle2, Copy, Download, RefreshCw, X } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
+
+const RELEASES_PAGE_URL = 'https://github.com/1423926549/ferrodb-studio/releases';
+const CHECK_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 180_000;
+const MAX_DOWNLOAD_ATTEMPTS = 3;
 
 interface UpdateModalProps {
   open: boolean;
@@ -117,11 +123,21 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const [status, setStatus] = useState<UpdateStatus>('checking');
   const [update, setUpdate] = useState<Update | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryNote, setRetryNote] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
 
+  const mountedRef = useRef(true);
   const initialUpdateRef = useRef<Update | null>(initialUpdate);
   initialUpdateRef.current = initialUpdate;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     getVersion()
@@ -132,10 +148,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const runCheck = useCallback(async () => {
     setStatus('checking');
     setErrorMsg(null);
+    setRetryNote(null);
     setDownloadedBytes(0);
     setTotalBytes(null);
     try {
-      const found = await check();
+      const found = await check({ timeout: CHECK_TIMEOUT_MS });
       onUpdateFound(found);
       if (found) {
         setUpdate(found);
@@ -152,6 +169,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setCopiedLink(false);
+    setRetryNote(null);
     if (initialUpdateRef.current) {
       setUpdate(initialUpdateRef.current);
       setStatus('available');
@@ -176,28 +195,62 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   if (!open) return null;
 
+  const manualReleaseUrl = update
+    ? `${RELEASES_PAGE_URL}/tag/v${update.version}`
+    : RELEASES_PAGE_URL;
+
+  const handleCopyDownloadLink = async () => {
+    const ok = await copyTextToClipboard(manualReleaseUrl);
+    if (ok) {
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    }
+  };
+
   const handleInstall = async () => {
     if (!update || status === 'downloading') return;
     setStatus('downloading');
     setErrorMsg(null);
-    setDownloadedBytes(0);
-    setTotalBytes(null);
-    try {
-      await update.downloadAndInstall((event) => {
-        if (event.event === 'Started') {
-          setTotalBytes(event.data.contentLength ?? null);
-          setDownloadedBytes(0);
-        } else if (event.event === 'Progress') {
-          setDownloadedBytes((prev) => prev + event.data.chunkLength);
-        } else if (event.event === 'Finished') {
-          setStatus('installed');
+    setRetryNote(null);
+
+    for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt += 1) {
+      if (!mountedRef.current) return;
+      setDownloadedBytes(0);
+      setTotalBytes(null);
+      try {
+        await update.downloadAndInstall(
+          (event) => {
+            if (!mountedRef.current) return;
+            if (event.event === 'Started') {
+              setTotalBytes(event.data.contentLength ?? null);
+              setDownloadedBytes(0);
+              setRetryNote(null);
+            } else if (event.event === 'Progress') {
+              setDownloadedBytes((prev) => prev + event.data.chunkLength);
+            } else if (event.event === 'Finished') {
+              setStatus('installed');
+            }
+          },
+          { timeout: DOWNLOAD_TIMEOUT_MS },
+        );
+        if (!mountedRef.current) return;
+        setRetryNote(null);
+        setStatus('installed');
+        await relaunch();
+        return;
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+          setRetryNote(
+            `下载连接中断，1.5 秒后自动第 ${attempt + 1}/${MAX_DOWNLOAD_ATTEMPTS} 次重试...`,
+          );
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        } else {
+          setRetryNote(null);
+          setErrorMsg(String(err));
+          setStatus('error');
         }
-      });
-      setStatus('installed');
-      await relaunch();
-    } catch (err) {
-      setErrorMsg(String(err));
-      setStatus('error');
+      }
     }
   };
 
@@ -256,9 +309,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           )}
 
           {status === 'error' && (
-            <div className="space-y-1.5 px-3.5 py-3 rounded-xl border" style={{ background: 'var(--danger-soft)', borderColor: 'var(--danger)', color: 'var(--danger)' }}>
+            <div className="space-y-2 px-3.5 py-3 rounded-xl border" style={{ background: 'var(--danger-soft)', borderColor: 'var(--danger)', color: 'var(--danger)' }}>
               <div className="font-semibold">检查或安装更新失败</div>
               <div className="font-mono text-[11px] break-all opacity-90">{errorMsg}</div>
+              <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                常见原因：访问 GitHub 下载通道（release-assets.githubusercontent.com）时代理或网络瞬时中断/超时。可点击下方「{update ? '重试下载' : '重新检查'}」，或复制链接用浏览器手动下载安装包覆盖安装。
+              </div>
             </div>
           )}
 
@@ -293,7 +349,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               {(status === 'downloading' || status === 'installed') && (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    <span>{status === 'installed' ? '下载与签名校验完成，正在重启...' : '正在下载并校验安装包...'}</span>
+                    <span>
+                      {status === 'installed'
+                        ? '下载与签名校验完成，正在重启...'
+                        : (retryNote ?? '正在下载并校验安装包...')}
+                    </span>
                     <span>
                       {formatBytes(downloadedBytes)}
                       {totalBytes ? ` / ${formatBytes(totalBytes)} (${progressPct}%)` : ''}
@@ -313,16 +373,36 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <button
-              type="button"
-              disabled={status === 'checking' || status === 'downloading' || status === 'installed'}
-              onClick={() => void runCheck()}
-              className="btn-ferro disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <RefreshCw size={13} className={status === 'checking' ? 'animate-spin' : ''} />
-              <span>重新检查</span>
-            </button>
+          <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={status === 'checking' || status === 'downloading' || status === 'installed'}
+                onClick={() => void runCheck()}
+                className="btn-ferro disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <RefreshCw size={13} className={status === 'checking' ? 'animate-spin' : ''} />
+                <span>重新检查</span>
+              </button>
+
+              {status === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDownloadLink()}
+                  className="btn-ferro"
+                  title={manualReleaseUrl}
+                >
+                  {copiedLink ? (
+                    <Check size={13} style={{ color: 'var(--success)' }} />
+                  ) : (
+                    <Copy size={13} />
+                  )}
+                  <span>
+                    {copiedLink ? '已复制链接' : update ? '复制下载链接' : '复制发布页链接'}
+                  </span>
+                </button>
+              )}
+            </div>
 
             <div className="flex items-center gap-2">
               <button
@@ -334,14 +414,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 {status === 'available' ? '稍后提醒' : '关闭'}
               </button>
 
-              {status === 'available' && update && (
+              {(status === 'available' || status === 'error') && update && (
                 <button
                   type="button"
                   onClick={() => void handleInstall()}
                   className="btn-ferro btn-ferro-accent"
                 >
                   <Download size={13} />
-                  <span>立即下载并安装</span>
+                  <span>{status === 'error' ? '重试下载' : '立即下载并安装'}</span>
                 </button>
               )}
             </div>

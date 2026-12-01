@@ -73,9 +73,13 @@ export interface TestConnectionResult {
   message: string;
 }
 
+export type DbObjectKind = 'table' | 'view' | 'procedure' | 'trigger' | 'event';
+
+export type OverviewKindFilter = 'all' | DbObjectKind;
+
 export interface TableObject {
   name: string;
-  kind: 'table' | 'view' | string;
+  kind: DbObjectKind | string;
   rowEstimate?: number | null;
   comment?: string | null;
 }
@@ -271,7 +275,7 @@ export interface WorkspaceTab {
   scriptId?: string;
   scriptName?: string;
   isDirty?: boolean;
-  overviewKindFilter?: 'all' | 'table' | 'view';
+  overviewKindFilter?: OverviewKindFilter;
 }
 
 export interface CapsuleMetrics {

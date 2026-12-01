@@ -168,6 +168,7 @@ pub fn run() {
             commands::list_database_tables,
             commands::fetch_table_page,
             commands::get_table_schema,
+            commands::get_object_definition,
             commands::apply_table_mutations,
             commands::execute_sql,
             commands::cancel_query,

@@ -163,7 +163,7 @@ fn rows_to_query_result(
 impl SqliteDriver {
     async fn query_tables(&self) -> Result<Vec<TableObject>> {
         let raw_tables: Vec<(String, String)> = sqlx::query_as(
-            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -460,6 +460,36 @@ impl SqlDatabaseDriver for SqliteDriver {
         })
         .await
         .map_err(|e| anyhow::anyhow!("DDL 执行任务异常中断: {e}"))?
+    }
+
+    async fn get_object_definition(
+        &self,
+        _database: Option<&str>,
+        object_kind: &str,
+        object_name: &str,
+    ) -> Result<String> {
+        let obj_type = match object_kind {
+            "view" => "view",
+            "trigger" => "trigger",
+            "table" => "table",
+            other => anyhow::bail!("SQLite 暂不支持查看 {other} 定义"),
+        };
+        let def: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = ? AND name = ? AND sql IS NOT NULL LIMIT 1",
+        )
+        .bind(obj_type)
+        .bind(object_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        def.map(|s| {
+            let trimmed = s.trim();
+            if trimmed.ends_with(';') {
+                format!("{trimmed}\n")
+            } else {
+                format!("{trimmed};\n")
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("未找到 {obj_type} {object_name} 的定义"))
     }
 
     async fn close(&self) {

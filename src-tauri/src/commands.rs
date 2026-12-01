@@ -449,6 +449,20 @@ pub async fn get_table_schema(
 }
 
 #[tauri::command]
+pub async fn get_object_definition(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: Option<String>,
+    object_kind: String,
+    object_name: String,
+) -> Result<String, String> {
+    let drv = get_sql_driver(&state, &connection_id).await?;
+    drv.get_object_definition(database.as_deref(), &object_kind, &object_name)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub async fn apply_table_mutations(
     state: State<'_, AppState>,
     req: BatchMutationRequest,

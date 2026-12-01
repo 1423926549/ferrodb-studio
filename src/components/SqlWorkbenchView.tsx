@@ -437,11 +437,13 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       for (const db of dbList) {
         const tableCacheKey = `${conn.id}\0${db.name}`;
         if (db.tables.length > 0) {
-          const summaries: SqlTableSummary[] = db.tables.map((t) => ({
-            name: t.name,
-            kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
-            comment: t.comment,
-          }));
+          const summaries: SqlTableSummary[] = db.tables
+            .filter((t) => t.kind === 'table' || t.kind === 'view')
+            .map((t) => ({
+              name: t.name,
+              kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+              comment: t.comment,
+            }));
           tablesByDb[db.name] = summaries;
           loadedTablesByDbRef.current[tableCacheKey] = summaries;
         } else {
@@ -462,11 +464,13 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           try {
             const fetchedTables = await api.listDatabaseTables(conn.id, dbNode.name);
             if (!cancelled) {
-              const summaries: SqlTableSummary[] = fetchedTables.map((t) => ({
-                name: t.name,
-                kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
-                comment: t.comment,
-              }));
+              const summaries: SqlTableSummary[] = fetchedTables
+                .filter((t) => t.kind === 'table' || t.kind === 'view')
+                .map((t) => ({
+                  name: t.name,
+                  kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+                  comment: t.comment,
+                }));
               loadedTablesByDbRef.current[tableCacheKey] = summaries;
               tablesByDb[dbNode.name] = summaries;
             }
@@ -541,10 +545,11 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       objectTree?.databases.find((d) => d.name === database) ?? objectTree?.databases?.[0];
     if (!dbNode) return;
 
-    const availableSummaries =
+    const availableSummaries = (
       dbNode.tables.length > 0
         ? dbNode.tables
-        : completionDataRef.current.tablesByDb[dbNode.name] ?? [];
+        : completionDataRef.current.tablesByDb[dbNode.name] ?? []
+    ).filter((t) => t.kind === 'table' || t.kind === 'view');
     if (availableSummaries.length === 0) return;
 
     let cancelled = false;

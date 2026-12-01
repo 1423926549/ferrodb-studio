@@ -124,8 +124,8 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
                       ? 'MongoDB 数据库 · 点击浏览集合与命令行'
                       : `${db.tables.length} 个集合`
                     : db.tablesLoaded === false
-                      ? '点击打开数据表清单'
-                      : `${db.tables.length} 张数据表/视图`;
+                      ? '点击打开数据库对象清单'
+                      : `${db.tables.length} 个数据库对象`;
 
               return (
                 <div

@@ -310,6 +310,93 @@ impl SqlDatabaseDriver for MysqlDriver {
                 comment,
             });
         }
+
+        // Procedures
+        if let Ok(proc_rows) = sqlx::query(
+            "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_COMMENT AS CHAR) \
+             FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE = 'PROCEDURE' \
+             ORDER BY ROUTINE_NAME",
+        )
+        .bind(database)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in &proc_rows {
+                if let Ok(name) = decode_mysql_text(row, 0) {
+                    let comment = decode_mysql_opt_text(row, 1)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    out.push(TableObject {
+                        name,
+                        kind: "procedure".to_string(),
+                        row_estimate: None,
+                        comment,
+                    });
+                }
+            }
+        }
+
+        // Triggers
+        if let Ok(trg_rows) = sqlx::query(
+            "SELECT CAST(TRIGGER_NAME AS CHAR), \
+             CAST(CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION, ' ON ', EVENT_OBJECT_TABLE) AS CHAR) \
+             FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = ? \
+             ORDER BY TRIGGER_NAME",
+        )
+        .bind(database)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in &trg_rows {
+                if let Ok(name) = decode_mysql_text(row, 0) {
+                    let comment = decode_mysql_opt_text(row, 1)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    out.push(TableObject {
+                        name,
+                        kind: "trigger".to_string(),
+                        row_estimate: None,
+                        comment,
+                    });
+                }
+            }
+        }
+
+        // Scheduled Events
+        if let Ok(evt_rows) = sqlx::query(
+            "SELECT CAST(EVENT_NAME AS CHAR), \
+             CAST(COALESCE(NULLIF(TRIM(EVENT_COMMENT), ''), CONCAT(STATUS, ' · ', EVENT_TYPE, CASE WHEN INTERVAL_VALUE IS NOT NULL THEN CONCAT(' EVERY ', INTERVAL_VALUE, ' ', INTERVAL_FIELD) ELSE '' END)) AS CHAR) \
+             FROM information_schema.EVENTS \
+             WHERE EVENT_SCHEMA = ? \
+             ORDER BY EVENT_NAME",
+        )
+        .bind(database)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in &evt_rows {
+                if let Ok(name) = decode_mysql_text(row, 0) {
+                    let comment = decode_mysql_opt_text(row, 1)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    out.push(TableObject {
+                        name,
+                        kind: "event".to_string(),
+                        row_estimate: None,
+                        comment,
+                    });
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -689,6 +776,159 @@ impl SqlDatabaseDriver for MysqlDriver {
         })
         .await
         .map_err(|e| anyhow::anyhow!("DDL 执行任务异常中断: {e}"))?
+    }
+
+    async fn get_object_definition(
+        &self,
+        database: Option<&str>,
+        object_kind: &str,
+        object_name: &str,
+    ) -> Result<String> {
+        let target_db = self
+            .resolve_db(database)
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow::anyhow!("MySQL 需要指定数据库上下文"))?;
+        let (schema, name) = if let Some((db_part, obj_part)) = object_name.split_once('.') {
+            (db_part.to_string(), obj_part.to_string())
+        } else {
+            (target_db, object_name.to_string())
+        };
+        let qtarget = format!(
+            "{}.{}",
+            quote_ident(DbDriver::Mysql, &schema),
+            quote_ident(DbDriver::Mysql, &name)
+        );
+
+        match object_kind {
+            "procedure" => {
+                let show_sql = format!("SHOW CREATE PROCEDURE {qtarget}");
+                if let Ok(rows) = sqlx::raw_sql(&show_sql).fetch_all(&self.pool).await {
+                    if let Some(row) = rows.first() {
+                        if let Ok(Some(ddl)) = decode_mysql_opt_text(row, 2) {
+                            let trimmed = ddl.trim();
+                            if !trimmed.is_empty() {
+                                return Ok(format!(
+                                    "-- 如需覆盖重建，可先取消下一行注释:\n-- DROP PROCEDURE IF EXISTS {qtarget};\nDELIMITER $$\n\n{trimmed}\n$$\n\nDELIMITER ;\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(row) = sqlx::query(
+                    "SELECT CAST(ROUTINE_DEFINITION AS CHAR) \
+                     FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = ? AND ROUTINE_TYPE = 'PROCEDURE' \
+                     LIMIT 1",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_optional(&self.pool)
+                .await?
+                {
+                    if let Ok(Some(body)) = decode_mysql_opt_text(&row, 0) {
+                        let trimmed = body.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(format!(
+                                "-- 仅获取到存储过程主体定义（缺少 SHOW CREATE PROCEDURE 权限或 DEFINER 受限）\nCREATE PROCEDURE {qtarget}()\n{trimmed}\n"
+                            ));
+                        }
+                    }
+                }
+                anyhow::bail!("未找到存储过程 {qtarget} 的定义或当前账号无访问权限")
+            }
+            "trigger" => {
+                let show_sql = format!("SHOW CREATE TRIGGER {qtarget}");
+                if let Ok(rows) = sqlx::raw_sql(&show_sql).fetch_all(&self.pool).await {
+                    if let Some(row) = rows.first() {
+                        if let Ok(Some(ddl)) = decode_mysql_opt_text(row, 2) {
+                            let trimmed = ddl.trim();
+                            if !trimmed.is_empty() {
+                                return Ok(format!(
+                                    "-- 如需覆盖重建，可先取消下一行注释:\n-- DROP TRIGGER IF EXISTS {qtarget};\nDELIMITER $$\n\n{trimmed}\n$$\n\nDELIMITER ;\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(row) = sqlx::query(
+                    "SELECT ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, CAST(ACTION_STATEMENT AS CHAR) \
+                     FROM information_schema.TRIGGERS \
+                     WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ? \
+                     LIMIT 1",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_optional(&self.pool)
+                .await?
+                {
+                    let timing = decode_mysql_opt_text(&row, 0).ok().flatten().unwrap_or_default();
+                    let event = decode_mysql_opt_text(&row, 1).ok().flatten().unwrap_or_default();
+                    let tbl = decode_mysql_opt_text(&row, 2).ok().flatten().unwrap_or_default();
+                    if let Ok(Some(stmt)) = decode_mysql_opt_text(&row, 3) {
+                        let trimmed = stmt.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(format!(
+                                "CREATE TRIGGER {qtarget} {timing} {event} ON {}\nFOR EACH ROW\n{trimmed};\n",
+                                quote_ident(DbDriver::Mysql, &tbl)
+                            ));
+                        }
+                    }
+                }
+                anyhow::bail!("未找到触发器 {qtarget} 的定义或当前账号无访问权限")
+            }
+            "event" => {
+                let show_sql = format!("SHOW CREATE EVENT {qtarget}");
+                if let Ok(rows) = sqlx::raw_sql(&show_sql).fetch_all(&self.pool).await {
+                    if let Some(row) = rows.first() {
+                        if let Ok(Some(ddl)) = decode_mysql_opt_text(row, 3) {
+                            let trimmed = ddl.trim();
+                            if !trimmed.is_empty() {
+                                return Ok(format!(
+                                    "-- 如需覆盖重建，可先取消下一行注释:\n-- DROP EVENT IF EXISTS {qtarget};\nDELIMITER $$\n\n{trimmed}\n$$\n\nDELIMITER ;\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(row) = sqlx::query(
+                    "SELECT CAST(EVENT_DEFINITION AS CHAR) \
+                     FROM information_schema.EVENTS \
+                     WHERE EVENT_SCHEMA = ? AND EVENT_NAME = ? \
+                     LIMIT 1",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_optional(&self.pool)
+                .await?
+                {
+                    if let Ok(Some(def)) = decode_mysql_opt_text(&row, 0) {
+                        let trimmed = def.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(format!("-- 事件主体定义\n{trimmed}\n"));
+                        }
+                    }
+                }
+                anyhow::bail!("未找到事件 {qtarget} 的定义或当前账号无访问权限")
+            }
+            "view" => {
+                let show_sql = format!("SHOW CREATE VIEW {qtarget}");
+                let rows = sqlx::raw_sql(&show_sql).fetch_all(&self.pool).await?;
+                if let Some(row) = rows.first() {
+                    if let Ok(Some(ddl)) = decode_mysql_opt_text(row, 1) {
+                        let trimmed = ddl.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(if trimmed.ends_with(';') {
+                                format!("{trimmed}\n")
+                            } else {
+                                format!("{trimmed};\n")
+                            });
+                        }
+                    }
+                }
+                anyhow::bail!("未找到视图 {qtarget} 的定义")
+            }
+            other => anyhow::bail!("MySQL 暂不支持查看 {other} 定义"),
+        }
     }
 
     async fn close(&self) {

@@ -117,7 +117,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
     [databases, selectedDb],
   );
   const tables = useMemo(
-    () => (activeDbNode?.tables ?? []).filter((t) => t.kind !== 'view'),
+    () => (activeDbNode?.tables ?? []).filter((t) => t.kind === 'table'),
     [activeDbNode],
   );
   const filteredMultiTables = useMemo(() => {
@@ -140,7 +140,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
         : defaultDatabase || databases[0]?.name) ?? '';
     setSelectedDb(targetDb);
     const targetDbNode = databases.find((d) => d.name === targetDb) ?? databases[0];
-    const targetTables = (targetDbNode?.tables ?? []).filter((t) => t.kind !== 'view');
+    const targetTables = (targetDbNode?.tables ?? []).filter((t) => t.kind === 'table');
     const firstTbl = defaultTable || targetTables[0]?.name || '';
     setSelectedTable(firstTbl);
     setSelectedTables(targetTables.map((t) => t.name));
@@ -559,7 +559,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                   setSelectedDb(nextDb);
                   const nextTables = (
                     databases.find((d) => d.name === nextDb)?.tables ?? []
-                  ).filter((t) => t.kind !== 'view');
+                  ).filter((t) => t.kind === 'table');
                   setSelectedTable(nextTables[0]?.name ?? '');
                   setSelectedTables(nextTables.map((t) => t.name));
                   autoSelectedForDbRef.current = nextTables.length > 0;
@@ -694,10 +694,12 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
               </span>
               <FerroSelect
                 value={selectedTable}
-                options={(activeDbNode?.tables ?? []).map((t) => ({
-                  value: t.name,
-                  label: t.name,
-                }))}
+                options={(activeDbNode?.tables ?? [])
+                  .filter((t) => t.kind === 'table' || t.kind === 'view')
+                  .map((t) => ({
+                    value: t.name,
+                    label: t.name,
+                  }))}
                 onChange={setSelectedTable}
                 mono
                 className="w-full"

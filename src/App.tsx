@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { AlertTriangle, Database, Plus } from 'lucide-react';
-import { api, buildDropDatabaseSql, buildDropTableSql } from './api/tauri';
+import {
+  api,
+  buildCallProcedureSql,
+  buildDropDatabaseSql,
+  buildDropTableSql,
+  buildNewObjectTemplateSql,
+} from './api/tauri';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ConfirmProdModal } from './components/ConfirmProdModal';
 import { ConnectionModal } from './components/ConnectionModal';
@@ -34,6 +40,7 @@ import {
 import type {
   CapsuleMetrics,
   ConnectionConfig,
+  DbObjectKind,
   ExportResultSnapshot,
   ObjectTree,
   ThemePolarity,
@@ -615,7 +622,7 @@ export const App: React.FC = () => {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const found = await check();
+        const found = await check({ timeout: 30_000 });
         if (!cancelled && found) {
           setAvailableUpdate(found);
           setUpdateModalOpen(true);
@@ -819,7 +826,8 @@ export const App: React.FC = () => {
       conn: ConnectionConfig,
       database: string,
       tableName: string,
-      tableKind: 'table' | 'view',
+      tableKind: DbObjectKind,
+      extraComment?: string | null,
     ) => {
       if (conn.driver === 'mongodb') {
         const sql = `db.getCollection("${tableName}").drop();`;
@@ -855,8 +863,15 @@ export const App: React.FC = () => {
         return;
       }
 
-      const sql = buildDropTableSql(conn.driver, database, tableName, tableKind);
-      const kindLabel = tableKind === 'view' ? '视图' : '数据表';
+      const sql = buildDropTableSql(conn.driver, database, tableName, tableKind, extraComment);
+      const kindLabelMap: Record<DbObjectKind, string> = {
+        table: '数据表',
+        view: '视图',
+        procedure: '存储过程',
+        trigger: '触发器',
+        event: '事件',
+      };
+      const kindLabel = kindLabelMap[tableKind] ?? '对象';
       setConfirmState({
         open: true,
         isProd: conn.env === 'prod',
@@ -934,7 +949,12 @@ export const App: React.FC = () => {
   };
 
   const openSqlTab = useCallback(
-    (conn: ConnectionConfig | null, database?: string, initialSql?: string) => {
+    (
+      conn: ConnectionConfig | null,
+      database?: string,
+      initialSql?: string,
+      customTitle?: string,
+    ) => {
       if (!conn) {
         notify('请先选择或新建一个数据库连接', true);
         return;
@@ -978,7 +998,7 @@ export const App: React.FC = () => {
       openOrFocusTab({
         id,
         kind: 'sql',
-        title: `查询 · ${conn.name}`,
+        title: customTitle || `查询 · ${conn.name}`,
         connectionId: conn.id,
         driver: conn.driver,
         database: db,
@@ -986,6 +1006,63 @@ export const App: React.FC = () => {
       });
     },
     [notify, openOrFocusTab, trees],
+  );
+
+  const handleOpenObjectDefinition = useCallback(
+    async (
+      conn: ConnectionConfig,
+      database: string,
+      objectKind: DbObjectKind,
+      objectName: string,
+    ) => {
+      setActiveConnId(conn.id);
+      const labelMap: Record<DbObjectKind, string> = {
+        table: '表',
+        view: '视图',
+        procedure: '过程',
+        trigger: '触发器',
+        event: '事件',
+      };
+      try {
+        const ddl = await api.getObjectDefinition(conn.id, database, objectKind, objectName);
+        openSqlTab(
+          conn,
+          database,
+          ddl,
+          `${labelMap[objectKind] ?? '对象'} · ${objectName}`,
+        );
+      } catch (err) {
+        notify(`获取${labelMap[objectKind] ?? '对象'} "${objectName}" 定义失败: ${String(err)}`, true);
+      }
+    },
+    [notify, openSqlTab],
+  );
+
+  const handleCallProcedure = useCallback(
+    (conn: ConnectionConfig, database: string, procName: string) => {
+      setActiveConnId(conn.id);
+      const sql = buildCallProcedureSql(conn.driver, database, procName);
+      openSqlTab(conn, database, sql, `调用 · ${procName}`);
+    },
+    [openSqlTab],
+  );
+
+  const handleNewObject = useCallback(
+    (
+      conn: ConnectionConfig,
+      database: string,
+      objectKind: 'procedure' | 'trigger' | 'event',
+    ) => {
+      setActiveConnId(conn.id);
+      const titleMap = {
+        procedure: `新建存储过程 · ${database}`,
+        trigger: `新建触发器 · ${database}`,
+        event: `新建事件 · ${database}`,
+      };
+      const sql = buildNewObjectTemplateSql(conn.driver, database, objectKind);
+      openSqlTab(conn, database, sql, titleMap[objectKind]);
+    },
+    [openSqlTab],
   );
 
   const handleOpenSavedScript = useCallback(
@@ -1217,21 +1294,33 @@ export const App: React.FC = () => {
           for (const t of db.tables) {
             if (tableCmdCount >= 300) break;
             tableCmdCount += 1;
-            cmds.push({
-              id: `tbl-${c.id}-${db.name}-${t.name}`,
-              label: `${c.name} / ${db.name} → ${t.name}`,
-              group: '数据表',
-              action: () =>
-                openOrFocusTab({
-                  id: `data:${c.id}:${db.name}:${t.name}`,
-                  kind: 'data',
-                  title: t.name,
-                  connectionId: c.id,
-                  driver: c.driver,
-                  database: db.name,
-                  tableName: t.name,
-                }),
-            });
+            const kind = t.kind;
+            if (kind === 'procedure' || kind === 'trigger' || kind === 'event') {
+              const groupLabel =
+                kind === 'procedure' ? '存储过程' : kind === 'trigger' ? '触发器' : '事件';
+              cmds.push({
+                id: `${kind}-${c.id}-${db.name}-${t.name}`,
+                label: `${c.name} / ${db.name} → ${t.name}`,
+                group: groupLabel,
+                action: () => void handleOpenObjectDefinition(c, db.name, kind, t.name),
+              });
+            } else {
+              cmds.push({
+                id: `tbl-${c.id}-${db.name}-${t.name}`,
+                label: `${c.name} / ${db.name} → ${t.name}`,
+                group: '数据表',
+                action: () =>
+                  openOrFocusTab({
+                    id: `data:${c.id}:${db.name}:${t.name}`,
+                    kind: 'data',
+                    title: t.name,
+                    connectionId: c.id,
+                    driver: c.driver,
+                    database: db.name,
+                    tableName: t.name,
+                  }),
+              });
+            }
           }
           if (tableCmdCount >= 300) break;
         }
@@ -1253,6 +1342,7 @@ export const App: React.FC = () => {
     connectedIds,
     connections,
     handleChangePolarity,
+    handleOpenObjectDefinition,
     handleOpenSavedScript,
     openOrFocusTab,
     openSqlTab,
@@ -1457,6 +1547,9 @@ export const App: React.FC = () => {
               isNewTable: true,
             });
           }}
+          onOpenObjectDefinition={handleOpenObjectDefinition}
+          onCallProcedure={handleCallProcedure}
+          onNewObject={handleNewObject}
           onNewDatabase={(conn) => {
             setActiveConnId(conn.id);
             setCreateDbConn(conn);
@@ -1770,6 +1863,17 @@ export const App: React.FC = () => {
                           tableName,
                         })
                       }
+                      onOpenObjectDefinition={(objectKind, objectName) =>
+                        void handleOpenObjectDefinition(
+                          tabConn,
+                          tab.database!,
+                          objectKind,
+                          objectName,
+                        )
+                      }
+                      onNewObject={(objectKind) =>
+                        handleNewObject(tabConn, tab.database!, objectKind)
+                      }
                       onRenameTable={(tableName) =>
                         setRenameTableTarget({
                           conn: tabConn,
@@ -1794,8 +1898,8 @@ export const App: React.FC = () => {
                           isNewTable: true,
                         });
                       }}
-                      onDropTable={(tableName, tableKind) =>
-                        handleDropTable(tabConn, tab.database!, tableName, tableKind)
+                      onDropTable={(tableName, tableKind, extraComment) =>
+                        handleDropTable(tabConn, tab.database!, tableName, tableKind, extraComment)
                       }
                       onNewQuery={(initialSql) => openSqlTab(tabConn, tab.database, initialSql)}
                       onOpenImport={() =>

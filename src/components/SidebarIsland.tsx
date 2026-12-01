@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  CalendarClock,
   ChevronDown,
   ChevronRight,
+  Code2,
   Columns3,
   Database,
   Download,
@@ -23,15 +25,18 @@ import {
   Unplug,
   Upload,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import type {
   ConnectionConfig,
+  DbObjectKind,
   ObjectTree,
+  OverviewKindFilter,
   TableObject,
   TableSchema,
   WorkspaceTab,
 } from '../types/ferro';
-import { api } from '../api/tauri';
+import { api, getSupportedObjectCategories } from '../api/tauri';
 import { copyTextToClipboard } from '../utils/clipboard';
 import type { SavedSqlScript } from '../utils/savedSqlScripts';
 import { DriverBadge } from './DriverBadge';
@@ -55,7 +60,7 @@ interface SidebarIslandProps {
   onOpenDatabaseOverview: (
     conn: ConnectionConfig,
     database: string,
-    kindFilter?: 'all' | 'table' | 'view',
+    kindFilter?: OverviewKindFilter,
   ) => void;
   onOpenRedisDb: (conn: ConnectionConfig, dbName: string) => void;
   onSelectConnection: (connId: string) => void;
@@ -68,13 +73,26 @@ interface SidebarIslandProps {
   onOpenTableDesigner: (conn: ConnectionConfig, database: string, tableName: string) => void;
   onRenameTable: (conn: ConnectionConfig, database: string, tableName: string) => void;
   onNewTable: (conn: ConnectionConfig, database: string) => void;
+  onOpenObjectDefinition: (
+    conn: ConnectionConfig,
+    database: string,
+    objectKind: DbObjectKind,
+    objectName: string,
+  ) => void;
+  onCallProcedure: (conn: ConnectionConfig, database: string, procName: string) => void;
+  onNewObject: (
+    conn: ConnectionConfig,
+    database: string,
+    objectKind: 'procedure' | 'trigger' | 'event',
+  ) => void;
   onNewDatabase: (conn: ConnectionConfig) => void;
   onDropDatabase: (conn: ConnectionConfig, database: string) => void;
   onDropTable: (
     conn: ConnectionConfig,
     database: string,
     tableName: string,
-    tableKind: 'table' | 'view',
+    tableKind: DbObjectKind,
+    extraComment?: string | null,
   ) => void;
   onNewSqlForConn: (conn: ConnectionConfig, database?: string, initialSql?: string) => void;
   onImportData: (conn: ConnectionConfig, database: string, tableName?: string) => void;
@@ -89,14 +107,15 @@ type ContextTarget =
       kind: 'folder';
       conn: ConnectionConfig;
       database: string;
-      folderKind: 'table' | 'view';
+      folderKind: DbObjectKind;
     }
   | {
       kind: 'table';
       conn: ConnectionConfig;
       database: string;
       tableName: string;
-      tableKind: 'table' | 'view';
+      tableKind: DbObjectKind;
+      extraComment?: string | null;
     }
   | { kind: 'script'; script: SavedSqlScript };
 
@@ -144,6 +163,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   onOpenTableDesigner,
   onRenameTable,
   onNewTable,
+  onOpenObjectDefinition,
+  onCallProcedure,
+  onNewObject,
   onNewDatabase,
   onDropDatabase,
   onDropTable,
@@ -559,8 +581,19 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     }
 
     if (t.kind === 'folder') {
+      const folderMeta: Record<
+        DbObjectKind,
+        { keySuffix: string; label: string; createLabel?: string }
+      > = {
+        table: { keySuffix: 'tables', label: '表', createLabel: '新建数据表' },
+        view: { keySuffix: 'views', label: '视图' },
+        procedure: { keySuffix: 'procedures', label: '存储过程', createLabel: '新建存储过程' },
+        trigger: { keySuffix: 'triggers', label: '触发器', createLabel: '新建触发器' },
+        event: { keySuffix: 'events', label: '事件', createLabel: '新建事件' },
+      };
+      const meta = folderMeta[t.folderKind];
       const isTables = t.folderKind === 'table';
-      const folderKey = `${t.conn.id}:${t.database}:${isTables ? 'tables' : 'views'}`;
+      const folderKey = `${t.conn.id}:${t.database}:${meta.keySuffix}`;
       const isOpen = categoryFolderOverrides[folderKey] ?? isTables;
       if (t.conn.driver === 'mongodb') {
         return [
@@ -589,13 +622,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       }
       const items: MenuItem[] = [
         {
-          label: isOpen
-            ? isTables
-              ? '收起表列表'
-              : '收起视图列表'
-            : isTables
-              ? '展开表列表'
-              : '展开视图列表',
+          label: isOpen ? `收起${meta.label}列表` : `展开${meta.label}列表`,
           icon: isOpen ? <FolderMinus size={13} /> : <FolderOpen size={13} />,
           onClick: () => toggleCategoryFolder(folderKey, isOpen),
         },
@@ -605,6 +632,18 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           label: '新建数据表',
           icon: <Plus size={13} />,
           onClick: () => onNewTable(t.conn, t.database),
+        });
+      } else if (
+        (t.folderKind === 'procedure' ||
+          t.folderKind === 'trigger' ||
+          t.folderKind === 'event') &&
+        meta.createLabel
+      ) {
+        const createKind = t.folderKind;
+        items.push({
+          label: meta.createLabel,
+          icon: <Plus size={13} />,
+          onClick: () => onNewObject(t.conn, t.database, createKind),
         });
       }
       items.push({
@@ -626,7 +665,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         });
       }
       items.push({
-        label: '刷新表清单',
+        label: '刷新对象清单',
         icon: <RefreshCw size={13} />,
         dividerBefore: true,
         onClick: () => {
@@ -682,6 +721,52 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           onClick: () => onDropTable(t.conn, t.database, t.tableName, 'table'),
         },
       ];
+    }
+
+    if (
+      t.tableKind === 'procedure' ||
+      t.tableKind === 'trigger' ||
+      t.tableKind === 'event'
+    ) {
+      const objLabel =
+        t.tableKind === 'procedure'
+          ? '存储过程'
+          : t.tableKind === 'trigger'
+            ? '触发器'
+            : '事件';
+      const items: MenuItem[] = [
+        {
+          label: '查看 / 编辑定义 (DDL)',
+          icon: <FileCode2 size={13} />,
+          onClick: () =>
+            onOpenObjectDefinition(t.conn, t.database, t.tableKind, t.tableName),
+        },
+      ];
+      if (t.tableKind === 'procedure') {
+        items.push({
+          label: '调用存储过程 (CALL)',
+          icon: <Play size={13} />,
+          onClick: () => onCallProcedure(t.conn, t.database, t.tableName),
+        });
+      }
+      items.push({
+        label: '复制对象名称',
+        icon: <ListTree size={13} />,
+        onClick: () => {
+          void copyTextToClipboard(t.tableName).then((ok) => {
+            onNotify?.(ok ? `已复制 ${t.tableName}` : '复制失败，请检查剪贴板权限', !ok);
+          });
+        },
+      });
+      items.push({
+        label: `删除${objLabel}`,
+        icon: <Trash2 size={13} />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () =>
+          onDropTable(t.conn, t.database, t.tableName, t.tableKind, t.extraComment),
+      });
+      return items;
     }
 
     return [
@@ -762,7 +847,8 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         icon: <Trash2 size={13} />,
         danger: true,
         dividerBefore: true,
-        onClick: () => onDropTable(t.conn, t.database, t.tableName, t.tableKind),
+        onClick: () =>
+          onDropTable(t.conn, t.database, t.tableName, t.tableKind, t.extraComment),
       },
     ];
   }, [
@@ -789,11 +875,15 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     onEditConnection,
     onDeleteConnection,
     onNewTable,
+    onOpenObjectDefinition,
+    onCallProcedure,
+    onNewObject,
     onOpenTableData,
     onOpenTableDesigner,
     onRenameTable,
     onOpenSavedScript,
     onDeleteSavedScript,
+    onNotify,
   ]);
 
   const hasFilter = filter.trim().length > 0;
@@ -815,7 +905,14 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     tbl: TableObject,
   ) => {
     const isMongo = conn.driver === 'mongodb';
-    const isView = tbl.kind === 'view';
+    const objKind: DbObjectKind =
+      tbl.kind === 'view' ||
+      tbl.kind === 'procedure' ||
+      tbl.kind === 'trigger' ||
+      tbl.kind === 'event'
+        ? tbl.kind
+        : 'table';
+    const isTableOrView = objKind === 'table' || objKind === 'view';
     const isActiveTable = Boolean(
       activeTab &&
         activeTab.connectionId === conn.id &&
@@ -827,7 +924,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     );
     const tableKey = `${conn.id}:${dbName}:${tbl.name}`;
     const isSelectedRow = selectedTreeTable === tableKey;
-    const isTableExpanded = expandedTables.has(tableKey);
+    const isTableExpanded = isTableOrView && expandedTables.has(tableKey);
     const isLoadingSchema = loadingTableKeys.has(tableKey);
     const schema = tableSchemas[tableKey];
     const schemaError = tableSchemaErrors[tableKey];
@@ -837,7 +934,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     const isIdxExpanded = expandedMetaFolders.has(idxKey);
 
     return (
-      <div key={tbl.name} className="space-y-0.5">
+      <div key={`${objKind}:${tbl.name}`} className="space-y-0.5">
         <div
           data-ferro-ctx-target="true"
           className={`tree-row flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg border text-xs cursor-pointer transition select-none ${
@@ -863,7 +960,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           title={
             isMongo
               ? `${tbl.name}（点击浏览集合文档）`
-              : `${tbl.name}（单击选中，双击打开，展开可查看列与索引）`
+              : isTableOrView
+                ? `${tbl.name}（单击选中，双击打开，展开可查看列与索引）`
+                : `${tbl.name}${tbl.comment ? ` — ${tbl.comment}` : ''}（双击查看定义，右键更多操作）`
           }
           onClick={() => {
             setSelectedTreeTable(tableKey);
@@ -871,19 +970,26 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
               onOpenTableData(conn, dbName, tbl.name);
             }
           }}
-          onDoubleClick={() => onOpenTableData(conn, dbName, tbl.name)}
+          onDoubleClick={() => {
+            if (isTableOrView) {
+              onOpenTableData(conn, dbName, tbl.name);
+            } else {
+              onOpenObjectDefinition(conn, dbName, objKind, tbl.name);
+            }
+          }}
           onContextMenu={(e) =>
             openContextMenu(e, {
               kind: 'table',
               conn,
               database: dbName,
               tableName: tbl.name,
-              tableKind: isView ? 'view' : 'table',
+              tableKind: objKind,
+              extraComment: tbl.comment,
             })
           }
         >
           <div className="flex items-center gap-1 min-w-0">
-            {!isMongo && (
+            {!isMongo && isTableOrView && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -908,8 +1014,14 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                 )}
               </button>
             )}
-            {isView ? (
+            {objKind === 'view' ? (
               <Eye size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            ) : objKind === 'procedure' ? (
+              <Code2 size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            ) : objKind === 'trigger' ? (
+              <Zap size={12} className="shrink-0" style={{ color: 'var(--warning)' }} />
+            ) : objKind === 'event' ? (
+              <CalendarClock size={12} className="shrink-0" style={{ color: 'var(--success)' }} />
             ) : (
               <Table2
                 size={12}
@@ -1043,7 +1155,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                 </div>
 
                 {/* 索引（视图不展示索引） */}
-                {!isView && (
+                {objKind === 'table' && (
                   <div>
                     <div
                       className="tree-row flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer transition select-none"
@@ -1332,59 +1444,90 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                         const activeOverviewFilter = isActiveDbOverview
                           ? (activeTab?.overviewKindFilter ?? 'all')
                           : null;
-                        const tableItems = tables.filter((t) => t.kind !== 'view');
-                        const viewItems = tables.filter((t) => t.kind === 'view');
+                        const groupedItems: Record<DbObjectKind, TableObject[]> = {
+                          table: [],
+                          view: [],
+                          procedure: [],
+                          trigger: [],
+                          event: [],
+                        };
+                        for (const item of tables) {
+                          const k: DbObjectKind =
+                            item.kind === 'view' ||
+                            item.kind === 'procedure' ||
+                            item.kind === 'trigger' ||
+                            item.kind === 'event'
+                              ? item.kind
+                              : 'table';
+                          groupedItems[k].push(item);
+                        }
+
+                        const folderConfig: Record<
+                          DbObjectKind,
+                          {
+                            keySuffix: string;
+                            label: string;
+                            emptyText: string;
+                            defaultOpen: boolean;
+                          }
+                        > = {
+                          table: {
+                            keySuffix: 'tables',
+                            label: conn.driver === 'mongodb' ? '集合' : '表',
+                            emptyText: conn.driver === 'mongodb' ? '暂无集合' : '暂无数据表',
+                            defaultOpen: true,
+                          },
+                          view: {
+                            keySuffix: 'views',
+                            label: '视图',
+                            emptyText: '暂无视图',
+                            defaultOpen: false,
+                          },
+                          procedure: {
+                            keySuffix: 'procedures',
+                            label: '存储过程',
+                            emptyText: '暂无存储过程',
+                            defaultOpen: false,
+                          },
+                          trigger: {
+                            keySuffix: 'triggers',
+                            label: '触发器',
+                            emptyText: '暂无触发器',
+                            defaultOpen: false,
+                          },
+                          event: {
+                            keySuffix: 'events',
+                            label: '事件',
+                            emptyText: '暂无事件',
+                            defaultOpen: false,
+                          },
+                        };
 
                         const categoryFolders: Array<{
-                          folderKind: 'table' | 'view';
+                          folderKind: DbObjectKind;
                           key: string;
                           label: string;
                           emptyText: string;
                           items: TableObject[];
                           isOpen: boolean;
                           isActiveFolder: boolean;
-                        }> =
-                          conn.driver === 'mongodb'
-                            ? [
-                                {
-                                  folderKind: 'table',
-                                  key: `${dbKey}:tables`,
-                                  label: '集合',
-                                  emptyText: '暂无集合',
-                                  items: tableItems,
-                                  isOpen:
-                                    hasFilter && tableItems.length > 0
-                                      ? true
-                                      : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
-                                  isActiveFolder: activeOverviewFilter === 'table',
-                                },
-                              ]
-                            : [
-                                {
-                                  folderKind: 'table',
-                                  key: `${dbKey}:tables`,
-                                  label: '表',
-                                  emptyText: '暂无数据表',
-                                  items: tableItems,
-                                  isOpen:
-                                    hasFilter && tableItems.length > 0
-                                      ? true
-                                      : (categoryFolderOverrides[`${dbKey}:tables`] ?? true),
-                                  isActiveFolder: activeOverviewFilter === 'table',
-                                },
-                                {
-                                  folderKind: 'view',
-                                  key: `${dbKey}:views`,
-                                  label: '视图',
-                                  emptyText: '暂无视图',
-                                  items: viewItems,
-                                  isOpen:
-                                    hasFilter && viewItems.length > 0
-                                      ? true
-                                      : (categoryFolderOverrides[`${dbKey}:views`] ?? false),
-                                  isActiveFolder: activeOverviewFilter === 'view',
-                                },
-                              ];
+                        }> = getSupportedObjectCategories(conn.driver).map((folderKind) => {
+                          const cfg = folderConfig[folderKind];
+                          const items = groupedItems[folderKind];
+                          const key = `${dbKey}:${cfg.keySuffix}`;
+                          return {
+                            folderKind,
+                            key,
+                            label: cfg.label,
+                            emptyText: cfg.emptyText,
+                            items,
+                            isOpen:
+                              hasFilter && items.length > 0
+                                ? true
+                                : (categoryFolderOverrides[key] ?? cfg.defaultOpen),
+                            isActiveFolder: activeOverviewFilter === folderKind,
+                          };
+                        });
 
                         return (
                           <div key={db.name} className="space-y-0.5">
@@ -1523,6 +1666,24 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                                               size={12}
                                               className="shrink-0"
                                               style={{ color: 'var(--accent)' }}
+                                            />
+                                          ) : folder.folderKind === 'procedure' ? (
+                                            <Code2
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{ color: 'var(--accent)' }}
+                                            />
+                                          ) : folder.folderKind === 'trigger' ? (
+                                            <Zap
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{ color: 'var(--warning)' }}
+                                            />
+                                          ) : folder.folderKind === 'event' ? (
+                                            <CalendarClock
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{ color: 'var(--success)' }}
                                             />
                                           ) : (
                                             <Table2

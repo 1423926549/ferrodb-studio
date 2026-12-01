@@ -11,11 +11,12 @@ import type {
   CsvNullMode,
   CsvPreviewResult,
   DbDriver,
+  DbObjectKind,
   ExportResult,
   ImportMode,
   ImportResult,
-  IndexDef,
   JsonExportMode,
+  IndexDef,
   MongoCommandResult,
   MongoFindResult,
   MongoIndexInfo,
@@ -61,6 +62,19 @@ export const api = {
 
   getTableSchema: (connectionId: string, database: string | undefined, tableName: string) =>
     invoke<TableSchema>('get_table_schema', { connectionId, database: database ?? null, tableName }),
+
+  getObjectDefinition: (
+    connectionId: string,
+    database: string | undefined,
+    objectKind: DbObjectKind,
+    objectName: string,
+  ) =>
+    invoke<string>('get_object_definition', {
+      connectionId,
+      database: database ?? null,
+      objectKind,
+      objectName,
+    }),
 
   applyTableMutations: (req: {
     connectionId: string;
@@ -351,14 +365,90 @@ export function buildDropDatabaseSql(driver: DbDriver, database: string): string
   return `DROP DATABASE ${quoteSingleIdent(driver, database)};`;
 }
 
+export function getSupportedObjectCategories(driver: DbDriver): DbObjectKind[] {
+  if (driver === 'mongodb') return ['table'];
+  if (driver === 'mysql') return ['table', 'view', 'procedure', 'trigger', 'event'];
+  if (driver === 'sqlite') return ['table', 'view', 'trigger'];
+  if (driver === 'redis') return [];
+  return ['table', 'view', 'procedure', 'trigger'];
+}
+
 export function buildDropTableSql(
   driver: DbDriver,
   database: string | undefined,
-  tableName: string,
-  kind: 'table' | 'view',
+  objectName: string,
+  kind: DbObjectKind,
+  extraComment?: string | null,
 ): string {
-  const stmt = kind === 'view' ? 'DROP VIEW' : 'DROP TABLE';
-  return `${stmt} ${quoteTableTarget(driver, database, tableName)};`;
+  const target = quoteTableTarget(driver, database, objectName);
+  if (kind === 'table') return `DROP TABLE ${target};`;
+  if (kind === 'view') return `DROP VIEW ${target};`;
+  if (kind === 'procedure') {
+    if (driver === 'postgres') return `DROP PROCEDURE ${target}();`;
+    return `DROP PROCEDURE ${target};`;
+  }
+  if (kind === 'event') {
+    return `DROP EVENT ${target};`;
+  }
+  // trigger
+  if (driver === 'postgres') {
+    const match = extraComment?.match(/^ON\s+(.+)$/i);
+    if (match?.[1]) {
+      const tblTarget = quoteTableTarget(driver, database, match[1].trim());
+      return `DROP TRIGGER ${quoteSingleIdent(driver, objectName)} ON ${tblTarget};`;
+    }
+    return `DROP TRIGGER ${quoteSingleIdent(driver, objectName)} ON <table_name>;`;
+  }
+  return `DROP TRIGGER ${target};`;
+}
+
+export function buildCallProcedureSql(
+  driver: DbDriver,
+  database: string | undefined,
+  procName: string,
+): string {
+  const target = quoteTableTarget(driver, database, procName);
+  if (driver === 'mssql') {
+    return `EXEC ${target};`;
+  }
+  return `CALL ${target}();`;
+}
+
+export function buildNewObjectTemplateSql(
+  driver: DbDriver,
+  database: string | undefined,
+  kind: 'procedure' | 'trigger' | 'event',
+): string {
+  const dbPrefix =
+    driver === 'mysql' && database?.trim() ? `${quoteSingleIdent('mysql', database.trim())}.` : '';
+  if (driver === 'mysql') {
+    if (kind === 'procedure') {
+      return `DELIMITER $$\n\nCREATE PROCEDURE ${dbPrefix}${quoteSingleIdent('mysql', 'new_procedure')}(IN p_id INT)\nBEGIN\n  SELECT p_id AS result;\nEND\n$$\n\nDELIMITER ;\n`;
+    }
+    if (kind === 'trigger') {
+      return `DELIMITER $$\n\nCREATE TRIGGER ${dbPrefix}${quoteSingleIdent('mysql', 'new_trigger')}\nAFTER INSERT ON ${dbPrefix}${quoteSingleIdent('mysql', 'target_table')}\nFOR EACH ROW\nBEGIN\n  -- 编写触发器逻辑\nEND\n$$\n\nDELIMITER ;\n`;
+    }
+    return `DELIMITER $$\n\nCREATE EVENT ${dbPrefix}${quoteSingleIdent('mysql', 'new_event')}\nON SCHEDULE EVERY 1 DAY\nSTARTS CURRENT_TIMESTAMP\nDO\nBEGIN\n  -- 编写定时事件逻辑\nEND\n$$\n\nDELIMITER ;\n`;
+  }
+  if (driver === 'postgres') {
+    if (kind === 'procedure') {
+      return `CREATE OR REPLACE PROCEDURE new_procedure(p_id INT)\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  -- 编写存储过程逻辑\nEND;\n$$;\n`;
+    }
+    return `-- 先定义触发器函数，再绑定触发器\nCREATE OR REPLACE FUNCTION trg_fn_new()\nRETURNS TRIGGER\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$;\n\nCREATE TRIGGER new_trigger\nAFTER INSERT ON target_table\nFOR EACH ROW\nEXECUTE FUNCTION trg_fn_new();\n`;
+  }
+  if (driver === 'mssql') {
+    if (kind === 'procedure') {
+      return `CREATE OR ALTER PROCEDURE [dbo].[usp_new_procedure]\n  @p_id INT = 0\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SELECT @p_id AS result;\nEND;\n`;
+    }
+    return `CREATE OR ALTER TRIGGER [dbo].[trg_new_trigger]\nON [dbo].[target_table]\nAFTER INSERT\nAS\nBEGIN\n  SET NOCOUNT ON;\n  -- 编写触发器逻辑\nEND;\n`;
+  }
+  if (driver === 'sqlite') {
+    return `CREATE TRIGGER new_trigger\nAFTER INSERT ON target_table\nFOR EACH ROW\nBEGIN\n  -- 编写触发器逻辑\nEND;\n`;
+  }
+  if (kind === 'procedure') {
+    return `CREATE OR REPLACE PROCEDURE NEW_PROCEDURE(p_id IN NUMBER) AS\nBEGIN\n  NULL;\nEND;\n`;
+  }
+  return `CREATE OR REPLACE TRIGGER NEW_TRIGGER\nAFTER INSERT ON TARGET_TABLE\nFOR EACH ROW\nBEGIN\n  NULL;\nEND;\n`;
 }
 
 export function resolveRenamedTableName(

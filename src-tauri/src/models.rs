@@ -105,7 +105,7 @@ pub struct TestConnectionResult {
 #[serde(rename_all = "camelCase")]
 pub struct TableObject {
     pub name: String,
-    pub kind: String, // "table" | "view"
+    pub kind: String, // "table" | "view" | "procedure" | "trigger" | "event"
     pub row_estimate: Option<i64>,
     #[serde(default)]
     pub comment: Option<String>,

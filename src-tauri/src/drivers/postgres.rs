@@ -428,7 +428,7 @@ impl PostgresDriver {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
+        let mut out: Vec<TableObject> = rows
             .into_iter()
             .map(|(schema, name, kind, est, comment)| {
                 let display = if schema == "public" {
@@ -445,7 +445,64 @@ impl PostgresDriver {
                         .filter(|s| !s.is_empty()),
                 }
             })
-            .collect())
+            .collect();
+
+        // Stored Procedures (PostgreSQL 11+ prokind = 'p')
+        if let Ok(proc_rows) = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT n.nspname, p.proname, pg_catalog.obj_description(p.oid, 'pg_proc') \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind = 'p' \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY n.nspname, p.proname",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
+            for (schema, name, comment) in proc_rows {
+                let display = if schema == "public" {
+                    name
+                } else {
+                    format!("{schema}.{name}")
+                };
+                out.push(TableObject {
+                    name: display,
+                    kind: "procedure".to_string(),
+                    row_estimate: None,
+                    comment: comment.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                });
+            }
+        }
+
+        // Triggers
+        if let Ok(trg_rows) = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT n.nspname, t.tgname, c.relname \
+             FROM pg_catalog.pg_trigger t \
+             JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE NOT t.tgisinternal \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY n.nspname, t.tgname",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
+            for (schema, name, relname) in trg_rows {
+                let tbl_display = if schema == "public" {
+                    relname
+                } else {
+                    format!("{schema}.{relname}")
+                };
+                out.push(TableObject {
+                    name,
+                    kind: "trigger".to_string(),
+                    row_estimate: None,
+                    comment: Some(format!("ON {tbl_display}")),
+                });
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -855,6 +912,72 @@ impl SqlDatabaseDriver for PostgresDriver {
         }
         tx.commit().await?;
         Ok(affected)
+    }
+
+    async fn get_object_definition(
+        &self,
+        database: Option<&str>,
+        object_kind: &str,
+        object_name: &str,
+    ) -> Result<String> {
+        self.ensure_target_db(database)?;
+        let (schema, name) = self.split_schema_table(object_name);
+        match object_kind {
+            "procedure" => {
+                let def: Option<String> = sqlx::query_scalar(
+                    "SELECT pg_catalog.pg_get_functiondef(p.oid) \
+                     FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = 'p' \
+                     LIMIT 1",
+                )
+                .bind(schema)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+                def.map(|s| {
+                    let t = s.trim();
+                    if t.ends_with(';') { format!("{t}\n") } else { format!("{t};\n") }
+                })
+                .ok_or_else(|| anyhow::anyhow!("未找到存储过程 {object_name} 的定义"))
+            }
+            "trigger" => {
+                let def: Option<String> = sqlx::query_scalar(
+                    "SELECT pg_catalog.pg_get_triggerdef(t.oid, true) \
+                     FROM pg_catalog.pg_trigger t \
+                     JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2 \
+                     LIMIT 1",
+                )
+                .bind(schema)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+                def.map(|s| {
+                    let t = s.trim();
+                    if t.ends_with(';') { format!("{t}\n") } else { format!("{t};\n") }
+                })
+                .ok_or_else(|| anyhow::anyhow!("未找到触发器 {object_name} 的定义"))
+            }
+            "view" => {
+                let def: Option<String> = sqlx::query_scalar(
+                    "SELECT pg_catalog.pg_get_viewdef(c.oid, true) \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v', 'm') \
+                     LIMIT 1",
+                )
+                .bind(schema)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+                let qname = self.qualify_table(object_name);
+                def.map(|s| format!("CREATE OR REPLACE VIEW {qname} AS\n{};\n", s.trim().trim_end_matches(';')))
+                    .ok_or_else(|| anyhow::anyhow!("未找到视图 {object_name} 的定义"))
+            }
+            other => anyhow::bail!("PostgreSQL 暂不支持查看 {other} 定义"),
+        }
     }
 
     async fn close(&self) {
