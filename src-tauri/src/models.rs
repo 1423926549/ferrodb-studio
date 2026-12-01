@@ -107,6 +107,8 @@ pub struct TableObject {
     pub name: String,
     pub kind: String, // "table" | "view"
     pub row_estimate: Option<i64>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 fn default_true() -> bool {

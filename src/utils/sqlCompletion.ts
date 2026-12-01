@@ -10,6 +10,7 @@ export interface TableColumnInfo {
 export interface SqlTableSummary {
   name: string;
   kind: 'table' | 'view';
+  comment?: string | null;
 }
 
 export interface SqlCompletionData {
@@ -590,10 +591,12 @@ function addTablesAndViews(
   boost: number,
 ): void {
   for (const t of tables) {
+    const kindLabel = t.kind === 'view' ? 'VIEW' : 'TABLE';
     addOption(bag, {
       label: t.name,
       type: 'class',
-      detail: t.kind === 'view' ? 'VIEW' : 'TABLE',
+      detail: t.comment ? `${kindLabel} · ${t.comment}` : kindLabel,
+      info: t.comment || undefined,
       boost,
     });
   }

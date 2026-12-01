@@ -165,6 +165,7 @@ impl MongoDriver {
                 name,
                 kind: "collection".to_string(),
                 row_estimate: None,
+                comment: None,
             })
             .collect())
     }

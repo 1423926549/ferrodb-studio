@@ -399,9 +399,15 @@ impl SqlDatabaseDriver for MssqlDriver {
         let rows = c
             .query(
                 "SELECT CAST(s.name AS NVARCHAR(256)), CAST(o.name AS NVARCHAR(256)), \
-                 CASE WHEN o.type = 'V' THEN 'view' ELSE 'table' END \
+                 CASE WHEN o.type = 'V' THEN 'view' ELSE 'table' END, \
+                 CASE WHEN o.type = 'V' THEN CAST(NULL AS BIGINT) \
+                      ELSE (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)) \
+                 END, \
+                 CAST(ep.value AS NVARCHAR(4000)) \
                  FROM sys.objects o \
                  JOIN sys.schemas s ON o.schema_id = s.schema_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = 'MS_Description' \
                  WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
                  ORDER BY CASE WHEN o.type = 'V' THEN 1 ELSE 0 END, s.name, o.name",
                 &[],
@@ -416,10 +422,22 @@ impl SqlDatabaseDriver for MssqlDriver {
                 let schema = r.try_get::<&str, _>(0).ok()??;
                 let name = r.try_get::<&str, _>(1).ok()??;
                 let kind = r.try_get::<&str, _>(2).ok()??;
+                let row_estimate = r
+                    .try_get::<i64, _>(3)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.max(0));
+                let comment = r
+                    .try_get::<&str, _>(4)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 Some(TableObject {
                     name: format!("{schema}.{name}"),
                     kind: kind.to_string(),
-                    row_estimate: None,
+                    row_estimate,
+                    comment,
                 })
             })
             .collect())

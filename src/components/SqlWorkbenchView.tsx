@@ -6,7 +6,7 @@ import {
   closeBracketsKeymap,
   completionKeymap,
 } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, selectAll, undo } from '@codemirror/commands';
 import { MSSQL, MySQL, PostgreSQL, SQLite, StandardSQL, sql } from '@codemirror/lang-sql';
 import { HighlightStyle, bracketMatching, syntaxHighlighting } from '@codemirror/language';
 import { EditorState, Compartment } from '@codemirror/state';
@@ -24,13 +24,17 @@ import {
   BookmarkPlus,
   Check,
   CheckSquare,
+  ClipboardPaste,
   Copy,
   Database,
   Maximize2,
   Play,
+  Redo2,
+  Scissors,
   Sparkles,
   Square,
   Trash2,
+  Undo2,
   X,
 } from 'lucide-react';
 import { api } from '../api/tauri';
@@ -380,6 +384,13 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     cell: CellValue;
   } | null>(null);
   const rowCtxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [editorCtxMenu, setEditorCtxMenu] = useState<{
+    x: number;
+    y: number;
+    hasSelection: boolean;
+    hasDoc: boolean;
+  } | null>(null);
+  const editorCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const [resultCellDetail, setResultCellDetail] = useState<{
     colName: string;
     dataType?: string;
@@ -429,6 +440,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           const summaries: SqlTableSummary[] = db.tables.map((t) => ({
             name: t.name,
             kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+            comment: t.comment,
           }));
           tablesByDb[db.name] = summaries;
           loadedTablesByDbRef.current[tableCacheKey] = summaries;
@@ -453,6 +465,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
               const summaries: SqlTableSummary[] = fetchedTables.map((t) => ({
                 name: t.name,
                 kind: t.kind.toLowerCase() === 'view' ? 'view' : 'table',
+                comment: t.comment,
               }));
               loadedTablesByDbRef.current[tableCacheKey] = summaries;
               tablesByDb[dbNode.name] = summaries;
@@ -1065,6 +1078,98 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     };
   }, [rowCtxMenu]);
 
+  const handleEditorContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setRowCtxMenu(null);
+    const view = viewRef.current;
+    const hasSelection = Boolean(view && !view.state.selection.main.empty);
+    const hasDoc = Boolean(view ? view.state.doc.length > 0 : sqlText.length > 0);
+    const menuW = 220;
+    const menuH = 330;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setEditorCtxMenu({ x, y, hasSelection, hasDoc });
+  };
+
+  useEffect(() => {
+    if (!editorCtxMenu) return;
+    const close = () => setEditorCtxMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        editorCtxMenuRef.current &&
+        e.target instanceof Node &&
+        editorCtxMenuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [editorCtxMenu]);
+
+  const handleEditorCopy = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const sel = view.state.selection.main;
+    if (sel.empty) return;
+    const text = view.state.sliceDoc(sel.from, sel.to);
+    await copyTextToClipboard(text);
+    view.focus();
+  };
+
+  const handleEditorCut = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const sel = view.state.selection.main;
+    if (sel.empty) return;
+    const text = view.state.sliceDoc(sel.from, sel.to);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: '' },
+        selection: { anchor: sel.from },
+      });
+    } else {
+      onNotify('剪切失败，请检查剪贴板权限', true);
+    }
+    view.focus();
+  };
+
+  const handleEditorPaste = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) {
+        view.focus();
+        return;
+      }
+      const sel = view.state.selection.main;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: text },
+        selection: { anchor: sel.from + text.length },
+      });
+      view.focus();
+    } catch {
+      onNotify('读取剪贴板失败，请直接使用 Ctrl+V 粘贴', true);
+      view.focus();
+    }
+  };
+
   const copySingleCell = async (cell: CellValue) => {
     const txt =
       cell === null || cell === undefined
@@ -1303,6 +1408,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       {/* CodeMirror 6 Editor */}
       <div
         ref={editorHostRef}
+        onContextMenu={handleEditorContextMenu}
         className="shrink-0 overflow-hidden"
         style={{ height: `${editorHeight}px` }}
       />
@@ -1805,6 +1911,183 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
             >
               <X size={12} />
               <span>取消选中</span>
+            </button>
+          </div>,
+          document.querySelector('.ferro-shell') ?? document.body,
+        )}
+
+      {/* SQL Editor Context Menu */}
+      {editorCtxMenu &&
+        createPortal(
+          <div
+            ref={editorCtxMenuRef}
+            className="fixed z-[160] min-w-[220px] py-1.5 rounded-xl border shadow-2xl text-xs select-none"
+            style={{
+              left: `${editorCtxMenu.x}px`,
+              top: `${editorCtxMenu.y}px`,
+              background: 'var(--island-bg)',
+              borderColor: 'var(--border-strong)',
+              backdropFilter: 'blur(18px)',
+              color: 'var(--text-primary)',
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button
+              type="button"
+              disabled={running || !editorCtxMenu.hasDoc}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void runSql();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <Play size={12} style={{ color: 'var(--accent)' }} />
+                <span>{editorCtxMenu.hasSelection ? '运行选中 SQL' : '运行 SQL'}</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+Enter</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasDoc}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                formatSqlDocument();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <Sparkles size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>{editorCtxMenu.hasSelection ? '格式化选中 SQL' : '格式化 SQL'}</span>
+              </span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                const view = viewRef.current;
+                if (view) {
+                  undo(view);
+                  view.focus();
+                }
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Undo2 size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>撤销</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+Z</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                const view = viewRef.current;
+                if (view) {
+                  redo(view);
+                  view.focus();
+                }
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Redo2 size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>重做</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+Y</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasSelection}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleEditorCut();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <Scissors size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>剪切</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+X</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasSelection}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleEditorCopy();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <Copy size={12} style={{ color: 'var(--accent)' }} />
+                <span>复制</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+C</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleEditorPaste();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <ClipboardPaste size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>粘贴</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+V</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasDoc}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                const view = viewRef.current;
+                if (view) {
+                  selectAll(view);
+                  view.focus();
+                }
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <CheckSquare size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>全选</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+A</span>
+            </button>
+
+            <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasDoc}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                handleTriggerSaveScript();
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <BookmarkPlus size={12} style={{ color: 'var(--accent)' }} />
+                <span>{scriptId ? '保存修改' : '保存脚本'}</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+S</span>
             </button>
           </div>,
           document.querySelector('.ferro-shell') ?? document.body,

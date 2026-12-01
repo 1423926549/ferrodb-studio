@@ -77,6 +77,7 @@ export interface TableObject {
   name: string;
   kind: 'table' | 'view' | string;
   rowEstimate?: number | null;
+  comment?: string | null;
 }
 
 export interface DatabaseNode {

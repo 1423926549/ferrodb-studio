@@ -412,18 +412,25 @@ fn pg_rows_to_result(
 
 impl PostgresDriver {
     async fn query_tables(&self) -> Result<Vec<TableObject>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END \
-             FROM information_schema.tables \
-             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
-             ORDER BY table_schema, table_type, table_name",
+        let rows: Vec<(String, String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT t.table_schema, t.table_name, \
+             CASE WHEN t.table_type = 'VIEW' THEN 'view' ELSE 'table' END, \
+             CASE WHEN t.table_type = 'VIEW' THEN NULL \
+                  WHEN c.reltuples IS NOT NULL AND c.reltuples >= 0 THEN c.reltuples::bigint \
+                  ELSE NULL END, \
+             pg_catalog.obj_description(c.oid, 'pg_class') \
+             FROM information_schema.tables t \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema \
+             LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
+             WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY t.table_schema, t.table_type, t.table_name",
         )
         .fetch_all(&self.pool)
         .await?;
 
         Ok(rows
             .into_iter()
-            .map(|(schema, name, kind)| {
+            .map(|(schema, name, kind, est, comment)| {
                 let display = if schema == "public" {
                     name
                 } else {
@@ -432,7 +439,10 @@ impl PostgresDriver {
                 TableObject {
                     name: display,
                     kind,
-                    row_estimate: None,
+                    row_estimate: est.map(|v| v.max(0)),
+                    comment: comment
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                 }
             })
             .collect())

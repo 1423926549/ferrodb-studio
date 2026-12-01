@@ -561,10 +561,8 @@ export const App: React.FC = () => {
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable ||
-          target.closest('.cm-editor'))
+        !target.closest('.cm-editor') &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
       ) {
         return;
       }

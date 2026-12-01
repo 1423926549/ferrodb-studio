@@ -411,7 +411,11 @@ impl SqlDatabaseDriver for OracleDriver {
         let conn = self.conn.lock().await;
         let tbl_res = conn
             .query(
-                "SELECT TABLE_NAME, NUM_ROWS FROM ALL_TABLES WHERE OWNER = :1 ORDER BY TABLE_NAME",
+                "SELECT t.TABLE_NAME, t.NUM_ROWS, c.COMMENTS \
+                 FROM ALL_TABLES t \
+                 LEFT JOIN ALL_TAB_COMMENTS c \
+                   ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_TYPE = 'TABLE' \
+                 WHERE t.OWNER = :1 ORDER BY t.TABLE_NAME",
                 &[schema.into()],
             )
             .await?;
@@ -422,25 +426,39 @@ impl SqlDatabaseDriver for OracleDriver {
                 continue;
             };
             let row_est = row.get(1).and_then(|v| v.as_i64()).map(|n| n.max(0));
+            let comment = row
+                .get_string(2)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             tables.push(TableObject {
                 name: name.to_string(),
                 kind: "table".to_string(),
                 row_estimate: row_est,
+                comment,
             });
         }
 
         let view_res = conn
             .query(
-                "SELECT VIEW_NAME FROM ALL_VIEWS WHERE OWNER = :1 ORDER BY VIEW_NAME",
+                "SELECT v.VIEW_NAME, c.COMMENTS \
+                 FROM ALL_VIEWS v \
+                 LEFT JOIN ALL_TAB_COMMENTS c \
+                   ON c.OWNER = v.OWNER AND c.TABLE_NAME = v.VIEW_NAME AND c.TABLE_TYPE = 'VIEW' \
+                 WHERE v.OWNER = :1 ORDER BY v.VIEW_NAME",
                 &[schema.into()],
             )
             .await?;
         for row in &view_res.rows {
             if let Some(name) = row.get_string(0) {
+                let comment = row
+                    .get_string(1)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 tables.push(TableObject {
                     name: name.to_string(),
                     kind: "view".to_string(),
                     row_estimate: None,
+                    comment,
                 });
             }
         }

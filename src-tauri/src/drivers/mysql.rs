@@ -272,7 +272,8 @@ impl SqlDatabaseDriver for MysqlDriver {
 
     async fn list_database_tables(&self, database: &str) -> Result<Vec<TableObject>> {
         let rows = sqlx::query(
-            "SELECT CAST(TABLE_NAME AS CHAR), IF(TABLE_TYPE = 'VIEW', 'view', 'table') \
+            "SELECT CAST(TABLE_NAME AS CHAR), IF(TABLE_TYPE = 'VIEW', 'view', 'table'), \
+             TABLE_ROWS, CAST(TABLE_COMMENT AS CHAR) \
              FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME",
         )
         .bind(database)
@@ -281,10 +282,32 @@ impl SqlDatabaseDriver for MysqlDriver {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
+            let name = decode_mysql_text(row, 0)?;
+            let kind = decode_mysql_text(row, 1)?;
+            let row_estimate = if kind == "view" {
+                None
+            } else if row.try_get_raw(2).map(|r| r.is_null()).unwrap_or(true) {
+                None
+            } else if let Ok(v) = row.try_get::<i64, _>(2) {
+                Some(v.max(0))
+            } else if let Ok(v) = row.try_get::<u64, _>(2) {
+                Some(i64::try_from(v).unwrap_or(i64::MAX))
+            } else {
+                decode_mysql_text(row, 2)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .map(|v| v.max(0))
+            };
+            let comment = decode_mysql_opt_text(row, 3)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !(kind == "view" && s.eq_ignore_ascii_case("VIEW")));
             out.push(TableObject {
-                name: decode_mysql_text(row, 0)?,
-                kind: decode_mysql_text(row, 1)?,
-                row_estimate: None,
+                name,
+                kind,
+                row_estimate,
+                comment,
             });
         }
         Ok(out)

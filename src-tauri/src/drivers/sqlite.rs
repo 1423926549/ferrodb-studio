@@ -174,6 +174,7 @@ impl SqliteDriver {
                 name,
                 kind,
                 row_estimate: None,
+                comment: None,
             })
             .collect())
     }

@@ -107,7 +107,13 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
     return tables.filter((t) => {
       const kind: 'table' | 'view' = t.kind === 'view' ? 'view' : 'table';
       if (kindFilter !== 'all' && kind !== kindFilter) return false;
-      if (q && !t.name.toLowerCase().includes(q)) return false;
+      if (
+        q &&
+        !t.name.toLowerCase().includes(q) &&
+        !(t.comment ?? '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
   }, [tables, filter, kindFilter]);
@@ -163,7 +169,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
               type="text"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder={isMongo ? '搜索集合...' : '搜索表名/视图...'}
+              placeholder={isMongo ? '搜索集合...' : '搜索表名/描述...'}
               className="input-ferro pl-7 w-44 text-xs"
             />
           </div>
@@ -228,19 +234,20 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
               <th>名称</th>
               <th style={{ width: 96 }}>类型</th>
               <th style={{ width: 120 }}>估算行数</th>
+              <th>描述</th>
               <th style={{ width: 320, minWidth: 320, textAlign: 'left' }}>操作</th>
             </tr>
           </thead>
           <tbody>
             {isLoadingTables && tables.length === 0 ? (
               <tr>
-                <td colSpan={5} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
+                <td colSpan={6} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
                   {isMongo ? '正在加载集合清单...' : '正在加载数据表清单...'}
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={5} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
+                <td colSpan={6} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
                   <div className="flex flex-col items-center gap-2">
                     <span>
                       {filter
@@ -308,8 +315,14 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
                     </td>
                     <td className="mono-num" style={{ color: 'var(--text-secondary)' }}>
                       {tbl.rowEstimate !== null && tbl.rowEstimate !== undefined
-                        ? tbl.rowEstimate
+                        ? tbl.rowEstimate.toLocaleString()
                         : '-'}
+                    </td>
+                    <td
+                      style={{ color: tbl.comment ? 'var(--text-secondary)' : 'var(--text-muted)' }}
+                      title={tbl.comment || undefined}
+                    >
+                      <span className="block truncate max-w-[320px]">{tbl.comment || '-'}</span>
                     </td>
                     <td
                       style={{ maxWidth: 'none', overflow: 'visible', width: 320, minWidth: 320 }}
