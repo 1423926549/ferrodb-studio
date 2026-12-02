@@ -18,6 +18,7 @@ import {
   Search,
   Square,
   Trash2,
+  Undo2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ import {
   formatRowsAsTsv,
 } from '../utils/sqlFormatter';
 import { useColumnResize } from '../utils/useColumnResize';
+import { useVirtualRows } from '../utils/useVirtualRows';
 import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
   clearWhereHistory,
@@ -51,6 +53,7 @@ import type {
 
 interface DataGridViewProps {
   tabId: string;
+  isActive?: boolean;
   conn: ConnectionConfig;
   database?: string;
   tableName: string;
@@ -84,6 +87,12 @@ interface InsertedRowEntry {
   afterRowKey: string | null;
 }
 
+interface UndoSnapshot {
+  dirtyCells: Record<string, CellValue>;
+  insertedRows: InsertedRowEntry[];
+  deletedRowIndices: number[];
+}
+
 type DisplayRow =
   | {
       rowKey: string;
@@ -105,6 +114,7 @@ function displayCell(val: CellValue): string {
 
 export const DataGridView: React.FC<DataGridViewProps> = ({
   tabId,
+  isActive = false,
   conn,
   database,
   tableName,
@@ -157,6 +167,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   } | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
   const colPickerBtnRef = useRef<HTMLButtonElement | null>(null);
   const colPickerMenuRef = useRef<HTMLDivElement | null>(null);
   const rowCtxMenuRef = useRef<HTMLDivElement | null>(null);
@@ -170,6 +181,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [insertedScrollTick, setInsertedScrollTick] = useState(0);
   const activeQueryIdRef = useRef<string | null>(null);
   const loadTokenRef = useRef(0);
+  const undoStackRef = useRef<UndoSnapshot[]>([]);
+  const [undoDepth, setUndoDepth] = useState(0);
 
   useEffect(() => {
     setWhereHistory(getWhereHistory(tableKey));
@@ -222,6 +235,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       setInsertedRows([]);
       setDeletedRowIndices(new Set());
       setSelectedRows(new Set());
+      undoStackRef.current = [];
+      setUndoDepth(0);
       lastSelectedRowPosRef.current = null;
       lastAddedInsIdRef.current = null;
       setEditing(null);
@@ -509,12 +524,60 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     setPage(1);
   };
 
+  const pushUndoSnapshot = useCallback(() => {
+    const snap: UndoSnapshot = {
+      dirtyCells: { ...dirtyCells },
+      insertedRows: insertedRows.map((r) => ({
+        ...r,
+        values: { ...r.values },
+      })),
+      deletedRowIndices: Array.from(deletedRowIndices),
+    };
+    undoStackRef.current = [...undoStackRef.current.slice(-29), snap];
+    setUndoDepth(undoStackRef.current.length);
+  }, [dirtyCells, insertedRows, deletedRowIndices]);
+
+  const handleUndo = useCallback(() => {
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const prev = stack[stack.length - 1];
+    undoStackRef.current = stack.slice(0, -1);
+    setUndoDepth(undoStackRef.current.length);
+    setDirtyCells(prev.dirtyCells);
+    setInsertedRows(prev.insertedRows);
+    setDeletedRowIndices(new Set(prev.deletedRowIndices));
+    setEditing(null);
+    setRowCtxMenu(null);
+    onNotify('已撤销上一步未提交修改');
+  }, [onNotify]);
+
+  const {
+    startIndex: virtStart,
+    endIndex: virtEnd,
+    topPad: virtTopPad,
+    bottomPad: virtBottomPad,
+    scrollToIndex: scrollGridToIndex,
+  } = useVirtualRows({
+    scrollRef: gridScrollRef,
+    itemCount: displayRows.length,
+    rowHeight: 33,
+    overscan: 12,
+    enabledThreshold: 60,
+  });
+
   useEffect(() => {
     if (insertedScrollTick === 0) return;
+    const targetId = lastAddedInsIdRef.current;
+    if (targetId !== null) {
+      const idx = displayRows.findIndex((r) => r.rowKey === `ins:${targetId}`);
+      if (idx >= 0) {
+        scrollGridToIndex(idx, 'auto');
+      }
+    }
     requestAnimationFrame(() => {
       lastInsertedRowRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     });
-  }, [insertedScrollTick]);
+  }, [insertedScrollTick, displayRows, scrollGridToIndex]);
 
   const getCellValueForRow = useCallback(
     (rowKey: string, colName: string): CellValue => {
@@ -552,6 +615,11 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     let parsed: CellValue = asNull ? null : draft;
     if (!asNull && typeof refVal === 'number' && draft.trim() !== '' && !Number.isNaN(Number(draft))) {
       parsed = Number(draft);
+    }
+
+    const curVal = getCellValueForRow(rowKey, colName);
+    if (curVal !== parsed) {
+      pushUndoSnapshot();
     }
 
     if (isBase && !Number.isNaN(rIdx)) {
@@ -602,6 +670,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   };
 
   const handleAddRow = () => {
+    pushUndoSnapshot();
     const blank: Record<string, CellValue> = {};
     for (const col of cols) {
       if (col.isPrimaryKey && col.dataType.toUpperCase().includes('INT')) {
@@ -666,6 +735,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       }
       if (runs.length === 0) return;
 
+      pushUndoSnapshot();
       const newEntries: InsertedRowEntry[] = [];
       for (const run of runs) {
         for (const clone of run.clones) {
@@ -680,11 +750,12 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       setInsertedScrollTick((n) => n + 1);
       onNotify(`已复制 ${newEntries.length} 行（绿色高亮行，可编辑后提交）`);
     },
-    [selectedRows, displayRows, cols, dirtyCells, onNotify],
+    [selectedRows, displayRows, cols, dirtyCells, pushUndoSnapshot, onNotify],
   );
 
   const handleDeleteSelected = () => {
     if (selectedRows.size === 0) return;
+    pushUndoSnapshot();
     const nextDeleted = new Set(deletedRowIndices);
     const insIdsToRemove = new Set<number>();
 
@@ -732,6 +803,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   };
 
   const handleDiscardAll = () => {
+    if (pendingCount > 0) {
+      pushUndoSnapshot();
+    }
     setDirtyCells({});
     setInsertedRows([]);
     setDeletedRowIndices(new Set());
@@ -740,6 +814,22 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     lastAddedInsIdRef.current = null;
     setEditing(null);
   };
+
+  const shortcutActionsRef = useRef<{
+    copyTsv: () => Promise<void>;
+    duplicateSelected: () => void;
+    deleteSelected: () => void;
+    undo: () => void;
+    commit: () => void;
+    clearSelection: () => void;
+  }>({
+    copyTsv: async () => {},
+    duplicateSelected: () => {},
+    deleteSelected: () => {},
+    undo: () => {},
+    commit: () => {},
+    clearSelection: () => {},
+  });
 
   const visibleCols = useMemo(() => {
     const mapped = cols.map((col, origIdx) => ({ col, origIdx }));
@@ -943,6 +1033,100 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       onNotify('复制失败，请检查剪贴板权限', true);
     }
   };
+
+  shortcutActionsRef.current = {
+    copyTsv: () => copySelectedRows('tsv'),
+    duplicateSelected: () => handleDuplicateSelected(),
+    deleteSelected: handleDeleteSelected,
+    undo: handleUndo,
+    commit: triggerPreviewPending,
+    clearSelection: () => {
+      setSelectedRows(new Set());
+      lastSelectedRowPosRef.current = null;
+    },
+  };
+
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (editing !== null || cellDetail !== null || rowCtxMenu !== null || colPickerOpen) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.closest('.cm-editor'))
+      ) {
+        return;
+      }
+      if (document.querySelector('.fixed.inset-0')) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && !e.shiftKey && !e.altKey && key === 'c') {
+        const textSel = window.getSelection()?.toString();
+        if (textSel && textSel.length > 0) return;
+        if (selectedRows.size > 0) {
+          e.preventDefault();
+          void shortcutActionsRef.current.copyTsv();
+        }
+        return;
+      }
+
+      if (mod && !e.shiftKey && !e.altKey && key === 's') {
+        e.preventDefault();
+        if (pendingCount > 0) {
+          shortcutActionsRef.current.commit();
+        } else {
+          onNotify('当前没有待提交的数据变更');
+        }
+        return;
+      }
+
+      if (mod && !e.shiftKey && !e.altKey && key === 'z') {
+        e.preventDefault();
+        shortcutActionsRef.current.undo();
+        return;
+      }
+
+      if (mod && !e.shiftKey && !e.altKey && key === 'd') {
+        if (selectedRows.size > 0) {
+          e.preventDefault();
+          shortcutActionsRef.current.duplicateSelected();
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' && selectedRows.size > 0) {
+        e.preventDefault();
+        shortcutActionsRef.current.deleteSelected();
+        return;
+      }
+
+      if (e.key === 'Escape' && selectedRows.size > 0) {
+        e.preventDefault();
+        shortcutActionsRef.current.clearSelection();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isActive,
+    editing,
+    cellDetail,
+    rowCtxMenu,
+    colPickerOpen,
+    selectedRows.size,
+    pendingCount,
+    onNotify,
+  ]);
 
   useEffect(() => {
     if (!highlightedCol) return;
@@ -1202,6 +1386,18 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             </button>
           )}
 
+          {undoDepth > 0 && (
+            <button
+              type="button"
+              onClick={handleUndo}
+              className="btn-ferro shrink-0"
+              title="撤销上一步未提交修改 (Ctrl+Z)"
+            >
+              <Undo2 size={13} />
+              <span>撤回</span>
+            </button>
+          )}
+
           {pendingCount > 0 && (
             <>
               <button
@@ -1244,7 +1440,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             className="btn-ferro shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
             title={
               selectedRows.size > 0
-                ? `复制选中的 ${selectedRows.size} 行并插入到下方`
+                ? `复制选中的 ${selectedRows.size} 行并插入到下方 (Ctrl+D)`
                 : '请先单击或 Ctrl/Shift 多选需要复制的行'
             }
           >
@@ -1275,7 +1471,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       </div>
 
       {/* Grid */}
-      <div className="flex-1 overflow-auto nice-scroll">
+      <div ref={gridScrollRef} className="flex-1 overflow-auto nice-scroll">
         <table
           ref={dataTableRef}
           className={`ferro-table ${dataColWidths ? 'has-col-widths' : ''}`}
@@ -1363,7 +1559,16 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           </thead>
 
           <tbody>
-            {displayRows.map((item, displayIdx) => {
+            {virtTopPad > 0 && (
+              <tr aria-hidden="true" className="pointer-events-none">
+                <td
+                  colSpan={Math.max(2, visibleCols.length + 1)}
+                  style={{ height: `${virtTopPad}px`, padding: 0, border: 'none' }}
+                />
+              </tr>
+            )}
+            {displayRows.slice(virtStart, virtEnd).map((item, virtOffset) => {
+              const displayIdx = virtStart + virtOffset;
               const isSelected = selectedRows.has(item.rowKey);
 
               if (item.kind === 'base') {
@@ -1530,6 +1735,14 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                 </tr>
               );
             })}
+            {virtBottomPad > 0 && (
+              <tr aria-hidden="true" className="pointer-events-none">
+                <td
+                  colSpan={Math.max(2, visibleCols.length + 1)}
+                  style={{ height: `${virtBottomPad}px`, padding: 0, border: 'none' }}
+                />
+              </tr>
+            )}
 
             {!loading && displayRows.length === 0 && (
               <tr>

@@ -27,6 +27,7 @@ import {
   ClipboardPaste,
   Copy,
   Database,
+  GitBranch,
   Maximize2,
   Play,
   Redo2,
@@ -53,7 +54,9 @@ import {
   formatSql,
   inferTableNameFromSql,
 } from '../utils/sqlFormatter';
+import { buildExplainSql, extractStatementAtCursor } from '../utils/sqlStatementAtCursor';
 import { useColumnResize } from '../utils/useColumnResize';
+import { useVirtualRows } from '../utils/useVirtualRows';
 import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
   createContextualSqlCompletionSource,
@@ -364,7 +367,6 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [activeStmtIdx, setActiveStmtIdx] = useState(0);
-  const [previewLimit, setPreviewLimit] = useState(500);
   const [messages, setMessages] = useState<string[]>([
     'SQL 工作台就绪 — 支持方言高亮、表名/字段自动补全与执行历史记录。',
   ]);
@@ -376,6 +378,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const [appliedResultWhere, setAppliedResultWhere] = useState('');
   const [selectedResultRows, setSelectedResultRows] = useState<Set<number>>(new Set());
   const lastSelectedRowPosRef = useRef<number | null>(null);
+  const resultScrollRef = useRef<HTMLDivElement | null>(null);
   const [rowCtxMenu, setRowCtxMenu] = useState<{
     x: number;
     y: number;
@@ -418,7 +421,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const viewRef = useRef<EditorView | null>(null);
   const themeCompartment = useRef(new Compartment());
   const sqlCompartment = useRef(new Compartment());
-  const runRef = useRef<() => void>(() => {});
+  const runRef = useRef<(mode?: 'cursor' | 'all' | 'explain') => void>(() => {});
   const saveTriggerRef = useRef<() => void>(() => {});
   const runTokenRef = useRef(0);
   const activeQueryIdRef = useRef<string | null>(null);
@@ -621,90 +624,101 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     refreshHistory();
   }, [refreshHistory]);
 
-  const runSql = useCallback(async () => {
-    const view = viewRef.current;
-    const fullDoc = view ? view.state.doc.toString() : sqlText;
-    let queryToRun = fullDoc;
-    if (view) {
-      const sel = view.state.selection.main;
-      if (!sel.empty) {
-        queryToRun = view.state.sliceDoc(sel.from, sel.to);
-      }
-    }
-    if (!queryToRun.trim()) {
-      return;
-    }
-
-    const reqToken = ++runTokenRef.current;
-    const queryId =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `q-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    activeQueryIdRef.current = queryId;
-    setRunning(true);
-    try {
-      const res = await api.executeSql({
-        connectionId: conn.id,
-        database,
-        sql: queryToRun,
-        queryId,
-      });
-      if (reqToken !== runTokenRef.current) return;
-
-      const stmtList = res.statementResults ?? [];
-      let defaultIdx = 0;
-      for (let i = stmtList.length - 1; i >= 0; i -= 1) {
-        if (stmtList[i].columns.length > 0) {
-          defaultIdx = i;
-          break;
+  const runSql = useCallback(
+    async (mode: 'cursor' | 'all' | 'explain' = 'cursor') => {
+      const view = viewRef.current;
+      const fullDoc = view ? view.state.doc.toString() : sqlText;
+      let queryToRun = fullDoc;
+      if (view) {
+        const sel = view.state.selection.main;
+        if (!sel.empty) {
+          queryToRun = view.state.sliceDoc(sel.from, sel.to);
+        } else if (mode === 'cursor' || mode === 'explain') {
+          const stmt = extractStatementAtCursor(fullDoc, sel.head);
+          if (stmt) {
+            queryToRun = stmt.sql;
+          }
         }
-        defaultIdx = stmtList.length - 1;
+      }
+      if (!queryToRun.trim()) {
+        return;
       }
 
-      setResult(res);
-      setActiveStmtIdx(Math.max(0, defaultIdx));
-      setPreviewLimit(500);
-      setResultWhereInput('');
-      setAppliedResultWhere('');
-      setSelectedResultRows(new Set());
-      lastSelectedRowPosRef.current = null;
-      setRowCtxMenu(null);
+      if (mode === 'explain') {
+        queryToRun = buildExplainSql(conn.driver, queryToRun);
+      }
 
-      const nowStr = new Date().toTimeString().slice(0, 8);
-      if (stmtList.length > 1) {
-        const stmtLogs = stmtList
-          .slice()
-          .reverse()
-          .map(
-            (s) =>
-              `[${nowStr}] [OK #${s.index}] ${s.message} (${s.executionMs}ms) — ${s.sqlPreview}`,
-          );
-        setMessages((prev) => [...stmtLogs, ...prev]);
-      } else {
+      const reqToken = ++runTokenRef.current;
+      const queryId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `q-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      activeQueryIdRef.current = queryId;
+      setRunning(true);
+      try {
+        const res = await api.executeSql({
+          connectionId: conn.id,
+          database,
+          sql: queryToRun,
+          queryId,
+        });
+        if (reqToken !== runTokenRef.current) return;
+
+        const stmtList = res.statementResults ?? [];
+        let defaultIdx = 0;
+        for (let i = stmtList.length - 1; i >= 0; i -= 1) {
+          if (stmtList[i].columns.length > 0) {
+            defaultIdx = i;
+            break;
+          }
+          defaultIdx = stmtList.length - 1;
+        }
+
+        setResult(res);
+        setActiveStmtIdx(Math.max(0, defaultIdx));
+        setResultWhereInput('');
+        setAppliedResultWhere('');
+        setSelectedResultRows(new Set());
+        lastSelectedRowPosRef.current = null;
+        setRowCtxMenu(null);
+
+        const nowStr = new Date().toTimeString().slice(0, 8);
+        if (stmtList.length > 1) {
+          const stmtLogs = stmtList
+            .slice()
+            .reverse()
+            .map(
+              (s) =>
+                `[${nowStr}] [OK #${s.index}] ${s.message} (${s.executionMs}ms) — ${s.sqlPreview}`,
+            );
+          setMessages((prev) => [...stmtLogs, ...prev]);
+        } else {
+          setMessages((prev) => [
+            `[${nowStr}] [OK${mode === 'explain' ? ':EXPLAIN' : ''}] ${res.message} · ${res.executionMs}ms`,
+            ...prev,
+          ]);
+        }
+        const hasAnyCols = res.columns.length > 0 || stmtList.some((s) => s.columns.length > 0);
+        setSubTab(hasAnyCols ? 'results' : 'messages');
+        await refreshHistory();
+      } catch (err) {
+        if (reqToken !== runTokenRef.current) return;
+        const errMsg = String(err);
         setMessages((prev) => [
-          `[${nowStr}] [OK] ${res.message} · ${res.executionMs}ms`,
+          `[${new Date().toTimeString().slice(0, 8)}] [ERROR] ${errMsg}`,
           ...prev,
         ]);
+        setSubTab('messages');
+        await refreshHistory();
+      } finally {
+        if (reqToken === runTokenRef.current) {
+          activeQueryIdRef.current = null;
+          setRunning(false);
+        }
       }
-      const hasAnyCols = res.columns.length > 0 || stmtList.some((s) => s.columns.length > 0);
-      setSubTab(hasAnyCols ? 'results' : 'messages');
-      await refreshHistory();
-    } catch (err) {
-      if (reqToken !== runTokenRef.current) return;
-      const errMsg = String(err);
-      setMessages((prev) => [
-        `[${new Date().toTimeString().slice(0, 8)}] [ERROR] ${errMsg}`,
-        ...prev,
-      ]);
-      setSubTab('messages');
-      await refreshHistory();
-    } finally {
-      if (reqToken === runTokenRef.current) {
-        activeQueryIdRef.current = null;
-        setRunning(false);
-      }
-    }
-  }, [conn.id, database, sqlText, refreshHistory]);
+    },
+    [conn.id, conn.driver, database, sqlText, refreshHistory],
+  );
 
   const cancelRun = async () => {
     runTokenRef.current += 1;
@@ -737,7 +751,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     }
   };
 
-  runRef.current = runSql;
+  runRef.current = (mode) => void runSql(mode);
 
   const sqlDialect = useMemo(() => {
     switch (conn.driver) {
@@ -763,7 +777,14 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       {
         key: 'Mod-Enter',
         run: () => {
-          runRef.current();
+          runRef.current('cursor');
+          return true;
+        },
+      },
+      {
+        key: 'Mod-Shift-Enter',
+        run: () => {
+          runRef.current('all');
           return true;
         },
       },
@@ -877,7 +898,6 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         setResultWhereInput(overrideWhere);
       }
       setAppliedResultWhere(next);
-      setPreviewLimit(500);
       setSelectedResultRows(new Set());
       lastSelectedRowPosRef.current = null;
       setRowCtxMenu(null);
@@ -885,7 +905,18 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     [resultWhereInput],
   );
 
-  const visibleRows = filteredIndexedRows.slice(0, previewLimit);
+  const {
+    startIndex: resultVirtStart,
+    endIndex: resultVirtEnd,
+    topPad: resultVirtTopPad,
+    bottomPad: resultVirtBottomPad,
+  } = useVirtualRows({
+    scrollRef: resultScrollRef,
+    itemCount: filteredIndexedRows.length,
+    rowHeight: 33,
+    overscan: 12,
+    enabledThreshold: 60,
+  });
 
   const resultColKeys = useMemo(
     () => activeCols.map((c, idx) => `${c.name}__${idx}`),
@@ -1266,15 +1297,35 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
               <span>停止执行</span>
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() => void runSql()}
-              className="btn-ferro btn-ferro-accent w-[144px] justify-center shrink-0"
-              title="运行 SQL（有选中内容时仅运行选中语句，Ctrl+Enter）"
-            >
-              <Play size={13} fill="currentColor" />
-              <span>运行 (Ctrl+Enter)</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void runSql('cursor')}
+                className="btn-ferro btn-ferro-accent justify-center shrink-0"
+                title="运行光标所在语句（有选中内容时仅运行选中语句，Ctrl+Enter）"
+              >
+                <Play size={13} fill="currentColor" />
+                <span>运行当前 (Ctrl+Enter)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void runSql('all')}
+                className="btn-ferro shrink-0"
+                title="运行整个编辑器脚本（有选中内容时运行选中语句，Ctrl+Shift+Enter）"
+              >
+                <Play size={12} />
+                <span>运行全部</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void runSql('explain')}
+                className="btn-ferro shrink-0"
+                title="查看当前/选中 SQL 语句的数据库执行计划 (EXPLAIN)"
+              >
+                <GitBranch size={13} />
+                <span>执行计划</span>
+              </button>
+            </div>
           )}
 
           <button
@@ -1499,7 +1550,6 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                 type="button"
                 onClick={() => {
                   setActiveStmtIdx(idx);
-                  setPreviewLimit(500);
                   setResultWhereInput('');
                   setAppliedResultWhere('');
                   setSelectedResultRows(new Set());
@@ -1566,26 +1616,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                 ) : null}
               </div>
 
-              {filteredIndexedRows.length > previewLimit && (
-                <div
-                  className="px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
-                  style={{ borderColor: 'var(--border-color)', background: 'var(--accent-soft)' }}
-                >
-                  <span>
-                    为保证流畅渲染，当前预览前 <strong>{visibleRows.length}</strong> /{' '}
-                    <strong>{filteredIndexedRows.length}</strong> 行
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewLimit((n) => n + 500)}
-                    className="btn-ferro"
-                  >
-                    加载更多 (+500)
-                  </button>
-                </div>
-              )}
-
-              <div className="flex-1 overflow-auto nice-scroll">
+              <div ref={resultScrollRef} className="flex-1 overflow-auto nice-scroll">
                 <table
                   ref={resultTableRef}
                   className={`ferro-table ${resultColWidths ? 'has-col-widths' : ''}`}
@@ -1633,59 +1664,78 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {visibleRows.map(({ row: r, origIdx }, viewIdx) => {
-                      const isSelected = selectedResultRows.has(origIdx);
-                      return (
-                        <tr
-                          key={origIdx}
-                          onClick={(e) => handleRowClick(viewIdx, origIdx, e)}
-                          style={isSelected ? { background: 'var(--accent-soft)' } : undefined}
-                        >
-                          <td
-                            className="mono-num text-center select-none cursor-pointer"
-                            style={{
-                              color: isSelected ? 'var(--accent)' : 'var(--text-muted)',
-                              background: isSelected ? 'var(--accent-soft)' : 'var(--island-bg)',
-                              fontWeight: isSelected ? 600 : undefined,
-                            }}
-                            onContextMenu={(e) =>
-                              handleRowContextMenu(viewIdx, origIdx, 0, r[0] ?? null, e)
-                            }
+                    {resultVirtTopPad > 0 && (
+                      <tr aria-hidden="true" className="pointer-events-none">
+                        <td
+                          colSpan={activeCols.length + 1}
+                          style={{ height: `${resultVirtTopPad}px`, padding: 0, border: 'none' }}
+                        />
+                      </tr>
+                    )}
+                    {filteredIndexedRows
+                      .slice(resultVirtStart, resultVirtEnd)
+                      .map(({ row: r, origIdx }, virtOffset) => {
+                        const viewIdx = resultVirtStart + virtOffset;
+                        const isSelected = selectedResultRows.has(origIdx);
+                        return (
+                          <tr
+                            key={origIdx}
+                            onClick={(e) => handleRowClick(viewIdx, origIdx, e)}
+                            style={isSelected ? { background: 'var(--accent-soft)' } : undefined}
                           >
-                            {viewIdx + 1}
-                          </td>
-                          {r.map((cell, cIdx) => {
-                            const colMeta = activeCols[cIdx];
-                            return (
-                              <td
-                                key={cIdx}
-                                className={`cursor-pointer select-none ${typeof cell === 'number' ? 'mono-num' : ''}`}
-                                style={{
-                                  color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)',
-                                  background: isSelected ? 'var(--accent-soft)' : undefined,
-                                }}
-                                title="单击选行 · Ctrl/Shift 多选 · 右键菜单 · 双击看详情"
-                                onContextMenu={(e) => handleRowContextMenu(viewIdx, origIdx, cIdx, cell, e)}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  setResultCellDetail({
-                                    colName: colMeta?.name ?? `col_${cIdx + 1}`,
-                                    dataType: colMeta?.dataType,
-                                    value: cell,
-                                  });
-                                }}
-                              >
-                                {cell === null
-                                  ? 'NULL'
-                                  : typeof cell === 'object'
-                                    ? JSON.stringify(cell)
-                                    : String(cell)}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
+                            <td
+                              className="mono-num text-center select-none cursor-pointer"
+                              style={{
+                                color: isSelected ? 'var(--accent)' : 'var(--text-muted)',
+                                background: isSelected ? 'var(--accent-soft)' : 'var(--island-bg)',
+                                fontWeight: isSelected ? 600 : undefined,
+                              }}
+                              onContextMenu={(e) =>
+                                handleRowContextMenu(viewIdx, origIdx, 0, r[0] ?? null, e)
+                              }
+                            >
+                              {viewIdx + 1}
+                            </td>
+                            {r.map((cell, cIdx) => {
+                              const colMeta = activeCols[cIdx];
+                              return (
+                                <td
+                                  key={cIdx}
+                                  className={`cursor-pointer select-none ${typeof cell === 'number' ? 'mono-num' : ''}`}
+                                  style={{
+                                    color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)',
+                                    background: isSelected ? 'var(--accent-soft)' : undefined,
+                                  }}
+                                  title="单击选行 · Ctrl/Shift 多选 · 右键菜单 · 双击看详情"
+                                  onContextMenu={(e) => handleRowContextMenu(viewIdx, origIdx, cIdx, cell, e)}
+                                  onDoubleClick={(e) => {
+                                    e.stopPropagation();
+                                    setResultCellDetail({
+                                      colName: colMeta?.name ?? `col_${cIdx + 1}`,
+                                      dataType: colMeta?.dataType,
+                                      value: cell,
+                                    });
+                                  }}
+                                >
+                                  {cell === null
+                                    ? 'NULL'
+                                    : typeof cell === 'object'
+                                      ? JSON.stringify(cell)
+                                      : String(cell)}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      })}
+                    {resultVirtBottomPad > 0 && (
+                      <tr aria-hidden="true" className="pointer-events-none">
+                        <td
+                          colSpan={activeCols.length + 1}
+                          style={{ height: `${resultVirtBottomPad}px`, padding: 0, border: 'none' }}
+                        />
+                      </tr>
+                    )}
                     {filteredIndexedRows.length === 0 && (
                       <tr>
                         <td

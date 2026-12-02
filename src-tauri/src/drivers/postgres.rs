@@ -1,12 +1,13 @@
-use crate::ddl::{generate_create_table_sql, quote_ident};
+use crate::ddl::{generate_create_table_sql_ext, quote_ident};
 use crate::drivers::{
     build_mutation_sql, effective_host_port, is_tls_handshake_error, split_sql_statements,
     sql_preview_snippet, statement_expects_result_set, QueryCancelContext, RowStreamSink,
     ServerCancelHandle, SqlDatabaseDriver,
 };
 use crate::models::{
-    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
-    QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject, TableSchema,
+    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, ForeignKeyDef, IndexDef, ObjectTree,
+    PageQueryRequest, QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject,
+    TableSchema,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -474,6 +475,33 @@ impl PostgresDriver {
             }
         }
 
+        // Functions (prokind = 'f')
+        if let Ok(fn_rows) = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT n.nspname, p.proname, pg_catalog.obj_description(p.oid, 'pg_proc') \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind = 'f' \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY n.nspname, p.proname",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
+            for (schema, name, comment) in fn_rows {
+                let display = if schema == "public" {
+                    name
+                } else {
+                    format!("{schema}.{name}")
+                };
+                out.push(TableObject {
+                    name: display,
+                    kind: "function".to_string(),
+                    row_estimate: None,
+                    comment: comment.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                });
+            }
+        }
+
         // Triggers
         if let Ok(trg_rows) = sqlx::query_as::<_, (String, String, String)>(
             "SELECT n.nspname, t.tgname, c.relname \
@@ -550,9 +578,26 @@ impl SqlDatabaseDriver for PostgresDriver {
         .await?;
         let pk_set: HashSet<String> = pk_rows.into_iter().collect();
 
-        let col_rows: Vec<(String, String, Option<i32>, String, Option<String>, Option<String>)> = sqlx::query_as(
+        let table_comment: Option<String> = sqlx::query_scalar(
+            "SELECT pg_catalog.obj_description(c.oid, 'pg_class') \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 \
+             LIMIT 1",
+        )
+        .bind(schema)
+        .bind(tbl)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .map(|s: String| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+        let col_rows: Vec<(String, String, Option<i32>, String, Option<String>, Option<String>, String)> = sqlx::query_as(
             "SELECT c.column_name, c.udt_name, c.character_maximum_length, c.is_nullable, c.column_default, \
-             pg_catalog.col_description(cls.oid, att.attnum) \
+             pg_catalog.col_description(cls.oid, att.attnum), c.is_identity \
              FROM information_schema.columns c \
              LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema \
              LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name \
@@ -567,14 +612,20 @@ impl SqlDatabaseDriver for PostgresDriver {
 
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
-            .map(|(name, udt_name, max_len, is_nullable, def, comment)| {
+            .map(|(name, udt_name, max_len, is_nullable, def, comment, is_identity)| {
                 let is_pk = pk_set.contains(&name);
+                let auto_increment = is_identity.eq_ignore_ascii_case("YES")
+                    || def
+                        .as_deref()
+                        .map(|d| d.to_ascii_lowercase().contains("nextval("))
+                        .unwrap_or(false);
                 ColumnDef {
                     name,
                     data_type: udt_name.to_uppercase(),
                     length: max_len.map(|n| n.to_string()),
                     nullable: is_nullable.eq_ignore_ascii_case("YES"),
                     is_primary_key: is_pk,
+                    auto_increment,
                     default_value: def,
                     comment: comment.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 }
@@ -607,13 +658,63 @@ impl SqlDatabaseDriver for PostgresDriver {
             })
             .collect();
 
-        let ddl = generate_create_table_sql(DbDriver::Postgres, table_name, &columns, &indexes);
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        if let Ok(fk_rows) = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+            "SELECT con.conname, \
+                    pa.attname, \
+                    CASE WHEN rn.nspname = 'public' THEN rc.relname ELSE rn.nspname || '.' || rc.relname END, \
+                    fa.attname, \
+                    CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END, \
+                    CASE con.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace ns ON ns.oid = cl.relnamespace \
+             JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
+             JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+             CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(attnum, fattnum, ord) \
+             JOIN pg_catalog.pg_attribute pa ON pa.attrelid = con.conrelid AND pa.attnum = cols.attnum \
+             JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = cols.fattnum \
+             WHERE con.contype = 'f' AND ns.nspname = $1 AND cl.relname = $2 \
+             ORDER BY con.conname, cols.ord",
+        )
+        .bind(schema)
+        .bind(tbl)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for (fk_name, col_name, ref_tbl, ref_col, on_del, on_upd) in fk_rows {
+                if let Some(existing) = foreign_keys.iter_mut().find(|f| f.name == fk_name) {
+                    existing.columns.push(col_name);
+                    existing.ref_columns.push(ref_col);
+                } else {
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name,
+                        columns: vec![col_name],
+                        ref_table: ref_tbl,
+                        ref_columns: vec![ref_col],
+                        on_delete: Some(on_del),
+                        on_update: Some(on_upd),
+                    });
+                }
+            }
+        }
+
+        let ddl = generate_create_table_sql_ext(
+            DbDriver::Postgres,
+            table_name,
+            &columns,
+            &indexes,
+            &foreign_keys,
+            table_comment.as_deref(),
+        );
         Ok(TableSchema {
             database: self.database.clone(),
             table_name: table_name.to_string(),
             columns,
             indexes,
             ddl,
+            table_comment,
+            foreign_keys,
         })
     }
 
@@ -940,6 +1041,24 @@ impl SqlDatabaseDriver for PostgresDriver {
                     if t.ends_with(';') { format!("{t}\n") } else { format!("{t};\n") }
                 })
                 .ok_or_else(|| anyhow::anyhow!("未找到存储过程 {object_name} 的定义"))
+            }
+            "function" => {
+                let def: Option<String> = sqlx::query_scalar(
+                    "SELECT pg_catalog.pg_get_functiondef(p.oid) \
+                     FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = 'f' \
+                     LIMIT 1",
+                )
+                .bind(schema)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+                def.map(|s| {
+                    let t = s.trim();
+                    if t.ends_with(';') { format!("{t}\n") } else { format!("{t};\n") }
+                })
+                .ok_or_else(|| anyhow::anyhow!("未找到函数 {object_name} 的定义"))
             }
             "trigger" => {
                 let def: Option<String> = sqlx::query_scalar(

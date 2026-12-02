@@ -1,11 +1,12 @@
-use crate::ddl::{generate_create_table_sql, quote_ident, quote_table_name};
+use crate::ddl::{generate_create_table_sql_ext, quote_ident, quote_table_name};
 use crate::drivers::{
     build_mutation_sql, effective_host_port, split_sql_statements, sql_preview_snippet,
     statement_expects_result_set, QueryCancelContext, RowStreamSink, SqlDatabaseDriver,
 };
 use crate::models::{
-    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
-    QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject, TableSchema,
+    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, ForeignKeyDef, IndexDef, ObjectTree,
+    PageQueryRequest, QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject,
+    TableSchema,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -480,6 +481,44 @@ impl SqlDatabaseDriver for MssqlDriver {
             }
         }
 
+        // Functions
+        if let Ok(stream) = c
+            .query(
+                "SELECT CAST(s.name AS NVARCHAR(256)), CAST(o.name AS NVARCHAR(256)), \
+                 CAST(ep.value AS NVARCHAR(4000)) \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON o.schema_id = s.schema_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = 'MS_Description' \
+                 WHERE o.type IN ('FN', 'IF', 'TF', 'FS', 'FT') AND o.is_ms_shipped = 0 \
+                 ORDER BY s.name, o.name",
+                &[],
+            )
+            .await
+        {
+            if let Ok(fn_rows) = stream.into_first_result().await {
+                for r in fn_rows {
+                    if let (Some(schema), Some(name)) = (
+                        r.try_get::<&str, _>(0).ok().flatten(),
+                        r.try_get::<&str, _>(1).ok().flatten(),
+                    ) {
+                        let comment = r
+                            .try_get::<&str, _>(2)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        out.push(TableObject {
+                            name: format!("{schema}.{name}"),
+                            kind: "function".to_string(),
+                            row_estimate: None,
+                            comment,
+                        });
+                    }
+                }
+            }
+        }
+
         // Triggers
         if let Ok(stream) = c
             .query(
@@ -539,9 +578,32 @@ impl SqlDatabaseDriver for MssqlDriver {
             .filter_map(|r| r.try_get::<&str, _>(0).ok().flatten().map(|s| s.to_string()))
             .collect();
 
+        let table_comment = if let Ok(stream) = c
+            .query(
+                "SELECT CAST(ep.value AS NVARCHAR(4000)) \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON o.schema_id = s.schema_id \
+                 JOIN sys.extended_properties ep \
+                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = N'MS_Description' \
+                 WHERE s.name = @P1 AND o.name = @P2",
+                &[&schema, &tbl],
+            )
+            .await
+        {
+            stream
+                .into_first_result()
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|r| r.try_get::<&str, _>(0).ok().flatten()).map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
         let col_rows = c
             .query(
-                "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE, COLUMN_DEFAULT \
+                "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE, COLUMN_DEFAULT, \
+                 CAST(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(@P1) + N'.' + QUOTENAME(@P2)), COLUMN_NAME, 'IsIdentity') AS INT) \
                  FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 ORDER BY ORDINAL_POSITION",
                 &[&schema, &tbl],
             )
@@ -595,6 +657,7 @@ impl SqlDatabaseDriver for MssqlDriver {
                     .map(|s| s.eq_ignore_ascii_case("YES"))
                     .unwrap_or(true);
                 let def = r.try_get::<&str, _>(4).ok().flatten().map(|s| s.to_string());
+                let auto_increment = r.try_get::<i32, _>(5).ok().flatten() == Some(1);
                 let is_pk = pk_set.contains(&name);
                 let comment = comment_map
                     .get(&name)
@@ -611,6 +674,7 @@ impl SqlDatabaseDriver for MssqlDriver {
                     length: max_len.map(|n| if n < 0 { "MAX".into() } else { n.to_string() }),
                     nullable,
                     is_primary_key: is_pk,
+                    auto_increment,
                     default_value: def,
                     comment,
                 })
@@ -663,13 +727,85 @@ impl SqlDatabaseDriver for MssqlDriver {
                 }
             }
         }
-        let ddl = generate_create_table_sql(DbDriver::Mssql, table_name, &columns, &indexes);
+
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        if let Ok(stream) = c
+            .query(
+                "SELECT CAST(fk.name AS NVARCHAR(256)), \
+                        CAST(pc.name AS NVARCHAR(256)), \
+                        CAST(rs.name + N'.' + rt.name AS NVARCHAR(512)), \
+                        CAST(rc.name AS NVARCHAR(256)), \
+                        CAST(fk.delete_referential_action_desc AS NVARCHAR(64)), \
+                        CAST(fk.update_referential_action_desc AS NVARCHAR(64)) \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+                 JOIN sys.objects pt ON fk.parent_object_id = pt.object_id \
+                 JOIN sys.schemas ps ON pt.schema_id = ps.schema_id \
+                 JOIN sys.columns pc ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id \
+                 JOIN sys.objects rt ON fkc.referenced_object_id = rt.object_id \
+                 JOIN sys.schemas rs ON rt.schema_id = rs.schema_id \
+                 JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id \
+                 WHERE ps.name = @P1 AND pt.name = @P2 \
+                 ORDER BY fk.name, fkc.constraint_column_id",
+                &[&schema, &tbl],
+            )
+            .await
+        {
+            if let Ok(fk_rows) = stream.into_first_result().await {
+                for r in fk_rows {
+                    let (Some(fk_name), Some(col_name), Some(ref_tbl), Some(ref_col)) = (
+                        r.try_get::<&str, _>(0).ok().flatten(),
+                        r.try_get::<&str, _>(1).ok().flatten(),
+                        r.try_get::<&str, _>(2).ok().flatten(),
+                        r.try_get::<&str, _>(3).ok().flatten(),
+                    ) else {
+                        continue;
+                    };
+                    let on_delete = r
+                        .try_get::<&str, _>(4)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.replace('_', " "))
+                        .filter(|s| !s.is_empty());
+                    let on_update = r
+                        .try_get::<&str, _>(5)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.replace('_', " "))
+                        .filter(|s| !s.is_empty());
+                    if let Some(existing) = foreign_keys.iter_mut().find(|f| f.name == fk_name) {
+                        existing.columns.push(col_name.to_string());
+                        existing.ref_columns.push(ref_col.to_string());
+                    } else {
+                        foreign_keys.push(ForeignKeyDef {
+                            name: fk_name.to_string(),
+                            columns: vec![col_name.to_string()],
+                            ref_table: ref_tbl.to_string(),
+                            ref_columns: vec![ref_col.to_string()],
+                            on_delete,
+                            on_update,
+                        });
+                    }
+                }
+            }
+        }
+
+        let ddl = generate_create_table_sql_ext(
+            DbDriver::Mssql,
+            table_name,
+            &columns,
+            &indexes,
+            &foreign_keys,
+            table_comment.as_deref(),
+        );
         Ok(TableSchema {
             database: target_db.unwrap_or("master").to_string(),
             table_name: table_name.to_string(),
             columns,
             indexes,
             ddl,
+            table_comment,
+            foreign_keys,
         })
     }
 

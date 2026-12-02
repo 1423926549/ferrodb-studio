@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Braces,
   CalendarClock,
   Code2,
   Database,
@@ -26,7 +27,11 @@ import type {
   OverviewKindFilter,
   TableObject,
 } from '../types/ferro';
-import { buildCallProcedureSql, getSupportedObjectCategories } from '../api/tauri';
+import {
+  buildCallFunctionSql,
+  buildCallProcedureSql,
+  getSupportedObjectCategories,
+} from '../api/tauri';
 import { DriverBadge } from './DriverBadge';
 
 interface DatabaseOverviewViewProps {
@@ -43,7 +48,7 @@ interface DatabaseOverviewViewProps {
   onOpenTableData: (tableName: string) => void;
   onOpenTableDesigner: (tableName: string) => void;
   onOpenObjectDefinition: (objectKind: DbObjectKind, objectName: string) => void;
-  onNewObject: (objectKind: 'procedure' | 'trigger' | 'event') => void;
+  onNewObject: (objectKind: 'procedure' | 'function' | 'trigger' | 'event') => void;
   onRenameTable: (tableName: string) => void;
   onNewTable: () => void;
   onDropTable: (
@@ -63,12 +68,19 @@ const KIND_META: Record<
   table: { filterLabel: '数据表', badge: 'TABLE' },
   view: { filterLabel: '视图', badge: 'VIEW' },
   procedure: { filterLabel: '存储过程', badge: 'PROC', newLabel: '新建存储过程' },
+  function: { filterLabel: '函数', badge: 'FUNC', newLabel: '新建函数' },
   trigger: { filterLabel: '触发器', badge: 'TRIGGER', newLabel: '新建触发器' },
   event: { filterLabel: '事件', badge: 'EVENT', newLabel: '新建事件' },
 };
 
 function normalizeObjectKind(raw: string): DbObjectKind {
-  if (raw === 'view' || raw === 'procedure' || raw === 'trigger' || raw === 'event') {
+  if (
+    raw === 'view' ||
+    raw === 'procedure' ||
+    raw === 'function' ||
+    raw === 'trigger' ||
+    raw === 'event'
+  ) {
     return raw;
   }
   return 'table';
@@ -202,10 +214,18 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   );
 
   const isRoutineCategory =
-    kindFilter === 'procedure' || kindFilter === 'trigger' || kindFilter === 'event';
+    kindFilter === 'procedure' ||
+    kindFilter === 'function' ||
+    kindFilter === 'trigger' ||
+    kindFilter === 'event';
 
   const handlePrimaryCreate = () => {
-    if (kindFilter === 'procedure' || kindFilter === 'trigger' || kindFilter === 'event') {
+    if (
+      kindFilter === 'procedure' ||
+      kindFilter === 'function' ||
+      kindFilter === 'trigger' ||
+      kindFilter === 'event'
+    ) {
       onNewObject(kindFilter);
       return;
     }
@@ -215,6 +235,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   const renderObjectIcon = (kind: DbObjectKind, isSelected: boolean) => {
     if (kind === 'view') return <Eye size={14} style={{ color: 'var(--accent)' }} />;
     if (kind === 'procedure') return <Code2 size={14} style={{ color: 'var(--accent)' }} />;
+    if (kind === 'function') return <Braces size={14} style={{ color: 'var(--accent)' }} />;
     if (kind === 'trigger') return <Zap size={14} style={{ color: 'var(--warning)' }} />;
     if (kind === 'event') return <CalendarClock size={14} style={{ color: 'var(--success)' }} />;
     return (
@@ -475,14 +496,18 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
                               <FileCode2 size={11} />
                               <span>查看定义</span>
                             </button>
-                            {kind === 'procedure' && (
+                            {(kind === 'procedure' || kind === 'function') && (
                               <button
                                 type="button"
                                 onClick={() =>
-                                  onNewQuery(buildCallProcedureSql(conn.driver, database, tbl.name))
+                                  onNewQuery(
+                                    kind === 'procedure'
+                                      ? buildCallProcedureSql(conn.driver, database, tbl.name)
+                                      : buildCallFunctionSql(conn.driver, database, tbl.name),
+                                  )
                                 }
                                 className="btn-ferro py-1 px-2 text-[11px] shrink-0"
-                                title="生成调用存储过程 SQL"
+                                title={kind === 'procedure' ? '生成调用存储过程 SQL' : '生成调用函数 SQL'}
                               >
                                 <Play size={11} />
                                 <span>调用</span>

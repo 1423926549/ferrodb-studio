@@ -1,4 +1,6 @@
-use crate::ddl::{generate_alter_ddl, generate_create_table_sql};
+use crate::ddl::{
+    generate_alter_ddl_ext, generate_create_table_sql_ext,
+};
 use crate::drivers::mongodb_driver::MongoDriver;
 use crate::drivers::mssql::MssqlDriver;
 use crate::drivers::mysql::MysqlDriver;
@@ -623,20 +625,26 @@ pub async fn clear_query_history(state: State<'_, AppState>) -> Result<(), Strin
 #[tauri::command]
 pub async fn generate_ddl_preview(req: DdlPreviewRequest) -> Result<String, String> {
     if req.is_new_table {
-        Ok(generate_create_table_sql(
+        Ok(generate_create_table_sql_ext(
             req.driver,
             &req.table_name,
             &req.desired_columns,
             &req.desired_indexes,
+            &req.desired_foreign_keys,
+            req.desired_table_comment.as_deref(),
         ))
     } else {
-        Ok(generate_alter_ddl(
+        Ok(generate_alter_ddl_ext(
             req.driver,
             &req.table_name,
             &req.original_columns,
             &req.desired_columns,
             &req.original_indexes,
             &req.desired_indexes,
+            &req.original_foreign_keys,
+            &req.desired_foreign_keys,
+            req.original_table_comment.as_deref(),
+            req.desired_table_comment.as_deref(),
         ))
     }
 }

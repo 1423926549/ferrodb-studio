@@ -19,6 +19,7 @@ interface WorkspaceTabsProps {
   tabs: WorkspaceTab[];
   activeTabId: string | null;
   onSelectTab: (tabId: string) => void;
+  onReorderTabs?: (fromIndex: number, toIndex: number) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
   onCloseLeftTabs: (tabId: string) => void;
@@ -38,6 +39,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
   tabs,
   activeTabId,
   onSelectTab,
+  onReorderTabs,
   onCloseTab,
   onCloseOtherTabs,
   onCloseLeftTabs,
@@ -46,6 +48,11 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
   onNewQueryTab,
 }) => {
   const [ctxMenu, setCtxMenu] = useState<TabContextState | null>(null);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    index: number;
+    side: 'left' | 'right';
+  } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -108,9 +115,49 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       >
         {tabs.map((tab, idx) => {
           const isActive = tab.id === activeTabId;
+          const isDragging = dragIndex === idx;
+          const indicatorShadow =
+            dropIndicator && dropIndicator.index === idx
+              ? dropIndicator.side === 'left'
+                ? 'inset 3px 0 0 var(--accent)'
+                : 'inset -3px 0 0 var(--accent)'
+              : undefined;
           return (
             <div
               key={tab.id}
+              draggable={Boolean(onReorderTabs)}
+              onDragStart={(e) => {
+                setDragIndex(idx);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', tab.id);
+              }}
+              onDragOver={(e) => {
+                if (dragIndex === null) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                const rect = e.currentTarget.getBoundingClientRect();
+                const side = e.clientX < rect.left + rect.width / 2 ? 'left' : 'right';
+                if (!dropIndicator || dropIndicator.index !== idx || dropIndicator.side !== side) {
+                  setDropIndicator({ index: idx, side });
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (dragIndex !== null) {
+                  const side = dropIndicator?.index === idx ? dropIndicator.side : 'left';
+                  let target = side === 'left' ? idx : idx + 1;
+                  if (dragIndex < target) target -= 1;
+                  if (target !== dragIndex) {
+                    onReorderTabs?.(dragIndex, target);
+                  }
+                }
+                setDragIndex(null);
+                setDropIndicator(null);
+              }}
+              onDragEnd={() => {
+                setDragIndex(null);
+                setDropIndicator(null);
+              }}
               onClick={() => onSelectTab(tab.id)}
               onAuxClick={(e) => {
                 if (e.button === 1) {
@@ -127,8 +174,11 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                 const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
                 setCtxMenu({ tabId: tab.id, index: idx, x, y });
               }}
-              className={`tab-item group ${isActive ? 'active' : ''}`}
-              title={`${tab.title}${tab.isDirty ? '（有未保存修改）' : ''}（右键查看标签操作）`}
+              className={`tab-item group ${isActive ? 'active' : ''} ${
+                isDragging ? 'opacity-45' : ''
+              }`}
+              style={indicatorShadow ? { boxShadow: indicatorShadow } : undefined}
+              title={`${tab.title}${tab.isDirty ? '（有未保存修改）' : ''}（可拖拽排序 · 右键查看标签操作）`}
             >
               <span style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}>
                 {iconForKind(tab.kind)}

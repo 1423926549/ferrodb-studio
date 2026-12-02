@@ -13,6 +13,7 @@ import type {
   DbDriver,
   DbObjectKind,
   ExportResult,
+  ForeignKeyDef,
   ImportMode,
   ImportResult,
   JsonExportMode,
@@ -101,6 +102,10 @@ export const api = {
     desiredColumns: ColumnDef[];
     originalIndexes: IndexDef[];
     desiredIndexes: IndexDef[];
+    originalTableComment?: string | null;
+    desiredTableComment?: string | null;
+    originalForeignKeys?: ForeignKeyDef[];
+    desiredForeignKeys?: ForeignKeyDef[];
   }) => invoke<string>('generate_ddl_preview', { req }),
 
   applyDdl: (req: { connectionId: string; database?: string; ddlSql: string }) =>
@@ -367,10 +372,10 @@ export function buildDropDatabaseSql(driver: DbDriver, database: string): string
 
 export function getSupportedObjectCategories(driver: DbDriver): DbObjectKind[] {
   if (driver === 'mongodb') return ['table'];
-  if (driver === 'mysql') return ['table', 'view', 'procedure', 'trigger', 'event'];
+  if (driver === 'mysql') return ['table', 'view', 'procedure', 'function', 'trigger', 'event'];
   if (driver === 'sqlite') return ['table', 'view', 'trigger'];
   if (driver === 'redis') return [];
-  return ['table', 'view', 'procedure', 'trigger'];
+  return ['table', 'view', 'procedure', 'function', 'trigger'];
 }
 
 export function buildDropTableSql(
@@ -386,6 +391,10 @@ export function buildDropTableSql(
   if (kind === 'procedure') {
     if (driver === 'postgres') return `DROP PROCEDURE ${target}();`;
     return `DROP PROCEDURE ${target};`;
+  }
+  if (kind === 'function') {
+    if (driver === 'postgres') return `DROP FUNCTION ${target}();`;
+    return `DROP FUNCTION ${target};`;
   }
   if (kind === 'event') {
     return `DROP EVENT ${target};`;
@@ -414,16 +423,31 @@ export function buildCallProcedureSql(
   return `CALL ${target}();`;
 }
 
+export function buildCallFunctionSql(
+  driver: DbDriver,
+  database: string | undefined,
+  fnName: string,
+): string {
+  const target = quoteTableTarget(driver, database, fnName);
+  if (driver === 'oracle') {
+    return `SELECT ${target}() FROM DUAL;`;
+  }
+  return `SELECT ${target}();`;
+}
+
 export function buildNewObjectTemplateSql(
   driver: DbDriver,
   database: string | undefined,
-  kind: 'procedure' | 'trigger' | 'event',
+  kind: 'procedure' | 'function' | 'trigger' | 'event',
 ): string {
   const dbPrefix =
     driver === 'mysql' && database?.trim() ? `${quoteSingleIdent('mysql', database.trim())}.` : '';
   if (driver === 'mysql') {
     if (kind === 'procedure') {
       return `DELIMITER $$\n\nCREATE PROCEDURE ${dbPrefix}${quoteSingleIdent('mysql', 'new_procedure')}(IN p_id INT)\nBEGIN\n  SELECT p_id AS result;\nEND\n$$\n\nDELIMITER ;\n`;
+    }
+    if (kind === 'function') {
+      return `DELIMITER $$\n\nCREATE FUNCTION ${dbPrefix}${quoteSingleIdent('mysql', 'new_function')}(p_val INT)\nRETURNS INT\nDETERMINISTIC\nBEGIN\n  RETURN p_val;\nEND\n$$\n\nDELIMITER ;\n`;
     }
     if (kind === 'trigger') {
       return `DELIMITER $$\n\nCREATE TRIGGER ${dbPrefix}${quoteSingleIdent('mysql', 'new_trigger')}\nAFTER INSERT ON ${dbPrefix}${quoteSingleIdent('mysql', 'target_table')}\nFOR EACH ROW\nBEGIN\n  -- 编写触发器逻辑\nEND\n$$\n\nDELIMITER ;\n`;
@@ -434,11 +458,17 @@ export function buildNewObjectTemplateSql(
     if (kind === 'procedure') {
       return `CREATE OR REPLACE PROCEDURE new_procedure(p_id INT)\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  -- 编写存储过程逻辑\nEND;\n$$;\n`;
     }
+    if (kind === 'function') {
+      return `CREATE OR REPLACE FUNCTION new_function(p_val INT)\nRETURNS INT\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN p_val;\nEND;\n$$;\n`;
+    }
     return `-- 先定义触发器函数，再绑定触发器\nCREATE OR REPLACE FUNCTION trg_fn_new()\nRETURNS TRIGGER\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$;\n\nCREATE TRIGGER new_trigger\nAFTER INSERT ON target_table\nFOR EACH ROW\nEXECUTE FUNCTION trg_fn_new();\n`;
   }
   if (driver === 'mssql') {
     if (kind === 'procedure') {
       return `CREATE OR ALTER PROCEDURE [dbo].[usp_new_procedure]\n  @p_id INT = 0\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SELECT @p_id AS result;\nEND;\n`;
+    }
+    if (kind === 'function') {
+      return `CREATE OR ALTER FUNCTION [dbo].[fn_new_function](@p_val INT)\nRETURNS INT\nAS\nBEGIN\n  RETURN @p_val;\nEND;\n`;
     }
     return `CREATE OR ALTER TRIGGER [dbo].[trg_new_trigger]\nON [dbo].[target_table]\nAFTER INSERT\nAS\nBEGIN\n  SET NOCOUNT ON;\n  -- 编写触发器逻辑\nEND;\n`;
   }
@@ -447,6 +477,9 @@ export function buildNewObjectTemplateSql(
   }
   if (kind === 'procedure') {
     return `CREATE OR REPLACE PROCEDURE NEW_PROCEDURE(p_id IN NUMBER) AS\nBEGIN\n  NULL;\nEND;\n`;
+  }
+  if (kind === 'function') {
+    return `CREATE OR REPLACE FUNCTION NEW_FUNCTION(p_val IN NUMBER) RETURN NUMBER AS\nBEGIN\n  RETURN p_val;\nEND;\n`;
   }
   return `CREATE OR REPLACE TRIGGER NEW_TRIGGER\nAFTER INSERT ON TARGET_TABLE\nFOR EACH ROW\nBEGIN\n  NULL;\nEND;\n`;
 }

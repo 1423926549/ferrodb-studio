@@ -73,7 +73,13 @@ export interface TestConnectionResult {
   message: string;
 }
 
-export type DbObjectKind = 'table' | 'view' | 'procedure' | 'trigger' | 'event';
+export type DbObjectKind =
+  | 'table'
+  | 'view'
+  | 'procedure'
+  | 'function'
+  | 'trigger'
+  | 'event';
 
 export type OverviewKindFilter = 'all' | DbObjectKind;
 
@@ -102,6 +108,7 @@ export interface ColumnDef {
   length?: string | null;
   nullable: boolean;
   isPrimaryKey: boolean;
+  autoIncrement?: boolean;
   defaultValue?: string | null;
   comment?: string | null;
 }
@@ -113,12 +120,23 @@ export interface IndexDef {
   method: string;
 }
 
+export interface ForeignKeyDef {
+  name: string;
+  columns: string[];
+  refTable: string;
+  refColumns: string[];
+  onDelete?: string | null;
+  onUpdate?: string | null;
+}
+
 export interface TableSchema {
   database: string;
   tableName: string;
   columns: ColumnDef[];
   indexes: IndexDef[];
   ddl: string;
+  tableComment?: string | null;
+  foreignKeys?: ForeignKeyDef[];
 }
 
 export interface QueryColumnMeta {

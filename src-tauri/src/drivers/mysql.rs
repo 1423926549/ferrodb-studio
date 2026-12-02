@@ -5,8 +5,9 @@ use crate::drivers::{
     QueryCancelContext, RowStreamSink, ServerCancelHandle, SqlDatabaseDriver,
 };
 use crate::models::{
-    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
-    QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject, TableSchema,
+    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, ForeignKeyDef, IndexDef, ObjectTree,
+    PageQueryRequest, QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject,
+    TableSchema,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -339,6 +340,34 @@ impl SqlDatabaseDriver for MysqlDriver {
             }
         }
 
+        // Functions
+        if let Ok(fn_rows) = sqlx::query(
+            "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_COMMENT AS CHAR) \
+             FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE = 'FUNCTION' \
+             ORDER BY ROUTINE_NAME",
+        )
+        .bind(database)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in &fn_rows {
+                if let Ok(name) = decode_mysql_text(row, 0) {
+                    let comment = decode_mysql_opt_text(row, 1)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    out.push(TableObject {
+                        name,
+                        kind: "function".to_string(),
+                        row_estimate: None,
+                        comment,
+                    });
+                }
+            }
+        }
+
         // Triggers
         if let Ok(trg_rows) = sqlx::query(
             "SELECT CAST(TRIGGER_NAME AS CHAR), \
@@ -406,9 +435,22 @@ impl SqlDatabaseDriver for MysqlDriver {
             .context("MySQL 查询表结构需要指定数据库名称")?
             .to_string();
 
+        let table_comment = sqlx::query(
+            "SELECT CAST(TABLE_COMMENT AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1",
+        )
+        .bind(&db)
+        .bind(table_name)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| decode_mysql_opt_text(&row, 0).ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("VIEW"));
+
         let col_rows = sqlx::query(
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
-             CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_COMMENT AS CHAR) \
+             CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_COMMENT AS CHAR), CAST(EXTRA AS CHAR) \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
         )
         .bind(&db)
@@ -425,6 +467,7 @@ impl SqlDatabaseDriver for MysqlDriver {
             let default_value = decode_mysql_opt_text(row, 4)?;
             let key = decode_mysql_text(row, 5)?;
             let comment = decode_mysql_text(row, 6)?;
+            let extra = decode_mysql_opt_text(row, 7).ok().flatten().unwrap_or_default();
             let length = col_type
                 .split_once('(')
                 .and_then(|(_, rest)| rest.strip_suffix(')'))
@@ -435,6 +478,7 @@ impl SqlDatabaseDriver for MysqlDriver {
                 length,
                 nullable: nullable.eq_ignore_ascii_case("YES"),
                 is_primary_key: key.eq_ignore_ascii_case("PRI"),
+                auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
                 default_value,
                 comment: if comment.is_empty() { None } else { Some(comment) },
             });
@@ -467,6 +511,45 @@ impl SqlDatabaseDriver for MysqlDriver {
             }
         }
 
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        if let Ok(fk_rows) = sqlx::query(
+            "SELECT CAST(kcu.CONSTRAINT_NAME AS CHAR), CAST(kcu.COLUMN_NAME AS CHAR), \
+             CAST(kcu.REFERENCED_TABLE_NAME AS CHAR), CAST(kcu.REFERENCED_COLUMN_NAME AS CHAR), \
+             CAST(rc.DELETE_RULE AS CHAR), CAST(rc.UPDATE_RULE AS CHAR) \
+             FROM information_schema.KEY_COLUMN_USAGE kcu \
+             LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+               ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+             WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
+        )
+        .bind(&db)
+        .bind(table_name)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in &fk_rows {
+                let Ok(fk_name) = decode_mysql_text(row, 0) else { continue; };
+                let Ok(col_name) = decode_mysql_text(row, 1) else { continue; };
+                let Ok(ref_tbl) = decode_mysql_text(row, 2) else { continue; };
+                let Ok(ref_col) = decode_mysql_text(row, 3) else { continue; };
+                let on_delete = decode_mysql_opt_text(row, 4).ok().flatten().filter(|s| !s.is_empty());
+                let on_update = decode_mysql_opt_text(row, 5).ok().flatten().filter(|s| !s.is_empty());
+                if let Some(existing) = foreign_keys.iter_mut().find(|f| f.name == fk_name) {
+                    existing.columns.push(col_name);
+                    existing.ref_columns.push(ref_col);
+                } else {
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name,
+                        columns: vec![col_name],
+                        ref_table: ref_tbl,
+                        ref_columns: vec![ref_col],
+                        on_delete,
+                        on_update,
+                    });
+                }
+            }
+        }
+
         let qtable = self.qualify_table(Some(&db), table_name);
         let ddl = match sqlx::query(&format!("SHOW CREATE TABLE {qtable}"))
             .fetch_optional(&self.pool)
@@ -484,6 +567,8 @@ impl SqlDatabaseDriver for MysqlDriver {
             columns,
             indexes,
             ddl,
+            table_comment,
+            foreign_keys,
         })
     }
 
@@ -909,6 +994,42 @@ impl SqlDatabaseDriver for MysqlDriver {
                     }
                 }
                 anyhow::bail!("未找到事件 {qtarget} 的定义或当前账号无访问权限")
+            }
+            "function" => {
+                let show_sql = format!("SHOW CREATE FUNCTION {qtarget}");
+                if let Ok(rows) = sqlx::raw_sql(&show_sql).fetch_all(&self.pool).await {
+                    if let Some(row) = rows.first() {
+                        if let Ok(Some(ddl)) = decode_mysql_opt_text(row, 2) {
+                            let trimmed = ddl.trim();
+                            if !trimmed.is_empty() {
+                                return Ok(format!(
+                                    "-- 如需覆盖重建，可先取消下一行注释:\n-- DROP FUNCTION IF EXISTS {qtarget};\nDELIMITER $$\n\n{trimmed}\n$$\n\nDELIMITER ;\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(row) = sqlx::query(
+                    "SELECT CAST(ROUTINE_DEFINITION AS CHAR) \
+                     FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = ? AND ROUTINE_TYPE = 'FUNCTION' \
+                     LIMIT 1",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_optional(&self.pool)
+                .await?
+                {
+                    if let Ok(Some(body)) = decode_mysql_opt_text(&row, 0) {
+                        let trimmed = body.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(format!(
+                                "-- 仅获取到函数主体定义（缺少 SHOW CREATE FUNCTION 权限或 DEFINER 受限）\nCREATE FUNCTION {qtarget}() RETURNS VARCHAR(255)\n{trimmed}\n"
+                            ));
+                        }
+                    }
+                }
+                anyhow::bail!("未找到函数 {qtarget} 的定义或当前账号无访问权限")
             }
             "view" => {
                 let show_sql = format!("SHOW CREATE VIEW {qtarget}");

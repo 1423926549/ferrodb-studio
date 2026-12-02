@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Braces,
   CalendarClock,
   ChevronDown,
   ChevronRight,
@@ -80,10 +81,11 @@ interface SidebarIslandProps {
     objectName: string,
   ) => void;
   onCallProcedure: (conn: ConnectionConfig, database: string, procName: string) => void;
+  onCallFunction: (conn: ConnectionConfig, database: string, fnName: string) => void;
   onNewObject: (
     conn: ConnectionConfig,
     database: string,
-    objectKind: 'procedure' | 'trigger' | 'event',
+    objectKind: 'procedure' | 'function' | 'trigger' | 'event',
   ) => void;
   onNewDatabase: (conn: ConnectionConfig) => void;
   onDropDatabase: (conn: ConnectionConfig, database: string) => void;
@@ -165,6 +167,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   onNewTable,
   onOpenObjectDefinition,
   onCallProcedure,
+  onCallFunction,
   onNewObject,
   onNewDatabase,
   onDropDatabase,
@@ -588,6 +591,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         table: { keySuffix: 'tables', label: '表', createLabel: '新建数据表' },
         view: { keySuffix: 'views', label: '视图' },
         procedure: { keySuffix: 'procedures', label: '存储过程', createLabel: '新建存储过程' },
+        function: { keySuffix: 'functions', label: '函数', createLabel: '新建函数' },
         trigger: { keySuffix: 'triggers', label: '触发器', createLabel: '新建触发器' },
         event: { keySuffix: 'events', label: '事件', createLabel: '新建事件' },
       };
@@ -635,6 +639,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         });
       } else if (
         (t.folderKind === 'procedure' ||
+          t.folderKind === 'function' ||
           t.folderKind === 'trigger' ||
           t.folderKind === 'event') &&
         meta.createLabel
@@ -725,15 +730,18 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
 
     if (
       t.tableKind === 'procedure' ||
+      t.tableKind === 'function' ||
       t.tableKind === 'trigger' ||
       t.tableKind === 'event'
     ) {
       const objLabel =
         t.tableKind === 'procedure'
           ? '存储过程'
-          : t.tableKind === 'trigger'
-            ? '触发器'
-            : '事件';
+          : t.tableKind === 'function'
+            ? '函数'
+            : t.tableKind === 'trigger'
+              ? '触发器'
+              : '事件';
       const items: MenuItem[] = [
         {
           label: '查看 / 编辑定义 (DDL)',
@@ -747,6 +755,12 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           label: '调用存储过程 (CALL)',
           icon: <Play size={13} />,
           onClick: () => onCallProcedure(t.conn, t.database, t.tableName),
+        });
+      } else if (t.tableKind === 'function') {
+        items.push({
+          label: '调用函数 (SELECT)',
+          icon: <Play size={13} />,
+          onClick: () => onCallFunction(t.conn, t.database, t.tableName),
         });
       }
       items.push({
@@ -877,6 +891,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     onNewTable,
     onOpenObjectDefinition,
     onCallProcedure,
+    onCallFunction,
     onNewObject,
     onOpenTableData,
     onOpenTableDesigner,
@@ -908,6 +923,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     const objKind: DbObjectKind =
       tbl.kind === 'view' ||
       tbl.kind === 'procedure' ||
+      tbl.kind === 'function' ||
       tbl.kind === 'trigger' ||
       tbl.kind === 'event'
         ? tbl.kind
@@ -1018,6 +1034,8 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
               <Eye size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
             ) : objKind === 'procedure' ? (
               <Code2 size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            ) : objKind === 'function' ? (
+              <Braces size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
             ) : objKind === 'trigger' ? (
               <Zap size={12} className="shrink-0" style={{ color: 'var(--warning)' }} />
             ) : objKind === 'event' ? (
@@ -1448,6 +1466,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                           table: [],
                           view: [],
                           procedure: [],
+                          function: [],
                           trigger: [],
                           event: [],
                         };
@@ -1455,6 +1474,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                           const k: DbObjectKind =
                             item.kind === 'view' ||
                             item.kind === 'procedure' ||
+                            item.kind === 'function' ||
                             item.kind === 'trigger' ||
                             item.kind === 'event'
                               ? item.kind
@@ -1487,6 +1507,12 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                             keySuffix: 'procedures',
                             label: '存储过程',
                             emptyText: '暂无存储过程',
+                            defaultOpen: false,
+                          },
+                          function: {
+                            keySuffix: 'functions',
+                            label: '函数',
+                            emptyText: '暂无函数',
                             defaultOpen: false,
                           },
                           trigger: {
@@ -1669,6 +1695,12 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                                             />
                                           ) : folder.folderKind === 'procedure' ? (
                                             <Code2
+                                              size={12}
+                                              className="shrink-0"
+                                              style={{ color: 'var(--accent)' }}
+                                            />
+                                          ) : folder.folderKind === 'function' ? (
+                                            <Braces
                                               size={12}
                                               className="shrink-0"
                                               style={{ color: 'var(--accent)' }}

@@ -1,5 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Edit3, FileCode2, Play, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Copy,
+  Edit3,
+  FileCode2,
+  Link2,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { api } from '../api/tauri';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { FerroCombobox, type FerroComboboxOption } from './FerroCombobox';
@@ -7,6 +20,7 @@ import type {
   CapsuleMetrics,
   ColumnDef,
   ConnectionConfig,
+  ForeignKeyDef,
   IndexDef,
 } from '../types/ferro';
 
@@ -118,26 +132,32 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
   onRequestProdConfirm,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<'columns' | 'indexes' | 'ddl'>('columns');
+  const [subTab, setSubTab] = useState<'columns' | 'indexes' | 'fks' | 'ddl'>('columns');
   const [ddlMode, setDdlMode] = useState<'diff' | 'full'>('diff');
   const [editingTableName, setEditingTableName] = useState(
     isNewTable ? 'new_table' : tableName,
   );
+  const [origTableComment, setOrigTableComment] = useState('');
+  const [tableComment, setTableComment] = useState('');
   const [origColumns, setOrigColumns] = useState<ColumnDef[]>([]);
   const [columns, setColumns] = useState<ColumnDef[]>([]);
   const [origIndexes, setOrigIndexes] = useState<IndexDef[]>([]);
   const [indexes, setIndexes] = useState<IndexDef[]>([]);
+  const [origForeignKeys, setOrigForeignKeys] = useState<ForeignKeyDef[]>([]);
+  const [foreignKeys, setForeignKeys] = useState<ForeignKeyDef[]>([]);
   const [ddlPreview, setDdlPreview] = useState('');
   const [fullCreateDdl, setFullCreateDdl] = useState('');
   const [fullCreateSource, setFullCreateSource] = useState<'native' | 'generated'>('generated');
   const [loadingFullDdl, setLoadingFullDdl] = useState(false);
   const [loading, setLoading] = useState(false);
   const [fieldSearch, setFieldSearch] = useState('');
+  const [onlyCommented, setOnlyCommented] = useState(false);
   const [ddlHeight, setDdlHeight] = useState(192);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setFieldSearch('');
+    setOnlyCommented(false);
   }, [conn.id, database, tableName]);
 
   useEffect(() => {
@@ -148,20 +168,34 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
 
   const loadSchema = useCallback(async () => {
     if (isNewTable) {
+      setOrigTableComment('');
+      setTableComment('');
       setOrigColumns([]);
       setColumns([]);
       setOrigIndexes([]);
       setIndexes([]);
+      setOrigForeignKeys([]);
+      setForeignKeys([]);
       return;
     }
 
     setLoading(true);
     try {
       const sch = await api.getTableSchema(conn.id, database, tableName);
+      setOrigTableComment(sch.tableComment ?? '');
+      setTableComment(sch.tableComment ?? '');
       setOrigColumns(sch.columns);
       setColumns(sch.columns.map((c) => ({ ...c })));
       setOrigIndexes(sch.indexes);
       setIndexes(sch.indexes.map((i) => ({ ...i, columns: [...i.columns] })));
+      setOrigForeignKeys(sch.foreignKeys ?? []);
+      setForeignKeys(
+        (sch.foreignKeys ?? []).map((fk) => ({
+          ...fk,
+          columns: [...fk.columns],
+          refColumns: [...fk.refColumns],
+        })),
+      );
     } catch (err) {
       onNotify(`加载表结构失败: ${String(err)}`, true);
     } finally {
@@ -188,10 +222,24 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
     if (isNewTable) return true;
     if (editingTableName !== tableName) return true;
     return (
+      origTableComment !== tableComment ||
       JSON.stringify(origColumns) !== JSON.stringify(columns) ||
-      JSON.stringify(origIndexes) !== JSON.stringify(indexes)
+      JSON.stringify(origIndexes) !== JSON.stringify(indexes) ||
+      JSON.stringify(origForeignKeys) !== JSON.stringify(foreignKeys)
     );
-  }, [isNewTable, editingTableName, tableName, origColumns, columns, origIndexes, indexes]);
+  }, [
+    isNewTable,
+    editingTableName,
+    tableName,
+    origTableComment,
+    tableComment,
+    origColumns,
+    columns,
+    origIndexes,
+    indexes,
+    origForeignKeys,
+    foreignKeys,
+  ]);
 
   const loadFullCreateDdl = useCallback(async () => {
     const targetName = editingTableName.trim() || tableName || 'new_table';
@@ -269,6 +317,10 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
         desiredColumns: columns,
         originalIndexes: [],
         desiredIndexes: indexes,
+        originalTableComment: '',
+        desiredTableComment: tableComment,
+        originalForeignKeys: [],
+        desiredForeignKeys: foreignKeys,
       });
       setFullCreateDdl(generated);
       setFullCreateSource('generated');
@@ -288,6 +340,8 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
     hasUnsavedStructureChanges,
     columns,
     indexes,
+    tableComment,
+    foreignKeys,
   ]);
 
   useEffect(() => {
@@ -312,6 +366,10 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
         desiredColumns: columns,
         originalIndexes: origIndexes,
         desiredIndexes: indexes,
+        originalTableComment: origTableComment,
+        desiredTableComment: tableComment,
+        originalForeignKeys: origForeignKeys,
+        desiredForeignKeys: foreignKeys,
       })
       .then((sql) => {
         if (!cancelled) setDdlPreview(sql);
@@ -329,38 +387,70 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
     columns,
     origIndexes,
     indexes,
+    origTableComment,
+    tableComment,
+    origForeignKeys,
+    foreignKeys,
   ]);
 
   useEffect(() => {
     onMetricsChange(tabId, {
-      rowLabel: `${columns.length} 字段 · ${indexes.length} 索引`,
+      rowLabel: `${columns.length} 字段 · ${indexes.length} 索引${foreignKeys.length > 0 ? ` · ${foreignKeys.length} 外键` : ''}`,
       latencyMs: 0,
       statusText: isNewTable ? `新建表: ${editingTableName}` : `设计: ${tableName}`,
       pendingCount: 0,
     });
-  }, [tabId, columns.length, indexes.length, isNewTable, editingTableName, tableName, onMetricsChange]);
+  }, [
+    tabId,
+    columns.length,
+    indexes.length,
+    foreignKeys.length,
+    isNewTable,
+    editingTableName,
+    tableName,
+    onMetricsChange,
+  ]);
 
   const typeOptions = DEFAULT_TYPES[conn.driver] ?? DEFAULT_TYPES.mysql;
+
+  const commentedCount = useMemo(
+    () => columns.filter((c) => Boolean(c.comment && c.comment.trim())).length,
+    [columns],
+  );
 
   const filteredColumns = useMemo(() => {
     const q = fieldSearch.trim().toLowerCase();
     const indexed = columns.map((col, origIdx) => ({ col, origIdx }));
-    if (!q) return indexed;
-    return indexed.filter(
-      ({ col }) =>
+    return indexed.filter(({ col }) => {
+      if (onlyCommented && !(col.comment && col.comment.trim())) return false;
+      if (!q) return true;
+      return (
         col.name.toLowerCase().includes(q) ||
         col.dataType.toLowerCase().includes(q) ||
         (col.comment ?? '').toLowerCase().includes(q) ||
-        (col.defaultValue ?? '').toLowerCase().includes(q),
-    );
-  }, [columns, fieldSearch]);
+        (col.defaultValue ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [columns, fieldSearch, onlyCommented]);
 
   const updateCol = (idx: number, patch: Partial<ColumnDef>) => {
     setColumns((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
   };
 
+  const moveColumn = (fromIdx: number, dir: -1 | 1) => {
+    setColumns((prev) => {
+      const toIdx = fromIdx + dir;
+      if (toIdx < 0 || toIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
   const addColumn = () => {
     setFieldSearch('');
+    setOnlyCommented(false);
     setColumns((prev) => [
       ...prev,
       {
@@ -369,6 +459,7 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
         length: conn.driver === 'sqlite' ? null : '64',
         nullable: true,
         isPrimaryKey: false,
+        autoIncrement: false,
         defaultValue: null,
         comment: null,
       },
@@ -384,6 +475,21 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
         columns: firstCol ? [firstCol] : [],
         isUnique: false,
         method: 'BTREE',
+      },
+    ]);
+  };
+
+  const addForeignKey = () => {
+    const firstCol = columns[0]?.name;
+    setForeignKeys((prev) => [
+      ...prev,
+      {
+        name: `fk_${editingTableName}_${prev.length + 1}`,
+        columns: firstCol ? [firstCol] : [],
+        refTable: '',
+        refColumns: ['id'],
+        onDelete: 'RESTRICT',
+        onUpdate: 'RESTRICT',
       },
     ]);
   };
@@ -484,6 +590,16 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
               />
             </label>
           )}
+          <label className="flex items-center gap-1.5 text-xs">
+            <span style={{ color: 'var(--text-muted)' }}>表注释:</span>
+            <input
+              type="text"
+              value={tableComment}
+              placeholder="表备注（可选）"
+              onChange={(e) => setTableComment(e.target.value)}
+              className="input-ferro w-40 text-xs"
+            />
+          </label>
           <button
             type="button"
             onClick={() => setSubTab('columns')}
@@ -497,6 +613,14 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
             className={`btn-ferro ${subTab === 'indexes' ? 'btn-ferro-accent' : ''}`}
           >
             索引管理 ({indexes.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('fks')}
+            className={`btn-ferro ${subTab === 'fks' ? 'btn-ferro-accent' : ''}`}
+          >
+            <Link2 size={13} />
+            <span>外键管理 ({foreignKeys.length})</span>
           </button>
           <button
             type="button"
@@ -536,7 +660,15 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                   </button>
                 )}
               </div>
-              {fieldSearch.trim() && (
+              <button
+                type="button"
+                onClick={() => setOnlyCommented((v) => !v)}
+                className={`btn-ferro ${onlyCommented ? 'btn-ferro-accent' : ''}`}
+                title="仅显示填写了注释的字段"
+              >
+                <span>仅看有注释 ({commentedCount})</span>
+              </button>
+              {(fieldSearch.trim() || onlyCommented) && (
                 <span className="mono-num text-[11px]" style={{ color: 'var(--accent)' }}>
                   匹配 {filteredColumns.length} / {columns.length}
                 </span>
@@ -551,6 +683,12 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
             <button type="button" onClick={addIndex} className="btn-ferro">
               <Plus size={13} />
               <span>新建索引</span>
+            </button>
+          )}
+          {subTab === 'fks' && (
+            <button type="button" onClick={addForeignKey} className="btn-ferro">
+              <Plus size={13} />
+              <span>新建外键</span>
             </button>
           )}
           {subTab === 'ddl' && (
@@ -599,103 +737,150 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                   <th>数据类型</th>
                   <th>长度/精度</th>
                   <th style={{ width: 92, textAlign: 'center' }}>允许 NULL</th>
-                  <th style={{ width: 72, textAlign: 'center' }}>主键</th>
+                  <th style={{ width: 64, textAlign: 'center' }}>主键</th>
+                  <th style={{ width: 64, textAlign: 'center' }}>自增</th>
                   <th>默认值</th>
                   <th>注释</th>
-                  <th style={{ width: 56, textAlign: 'center' }}>操作</th>
+                  <th style={{ width: 96, textAlign: 'center' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredColumns.map(({ col, origIdx }) => (
-                  <tr key={origIdx}>
-                    <td>
-                      <input
-                        type="text"
-                        value={col.name}
-                        onChange={(e) => updateCol(origIdx, { name: e.target.value })}
-                        className="input-ferro font-mono w-36 py-1"
-                      />
-                    </td>
-                    <td style={{ overflow: 'visible' }}>
-                      <FerroCombobox
-                        value={col.dataType}
-                        options={typeOptions}
-                        onChange={(val) => updateCol(origIdx, { dataType: val })}
-                        uppercase
-                        mono
-                        compact
-                        className="w-36"
-                        menuMinWidth={210}
-                        placeholder="选择或输入类型"
-                      />
-                    </td>
-                    <td>
-                      <input
-                        type="text"
-                        value={col.length ?? ''}
-                        placeholder="如 128"
-                        onChange={(e) => updateCol(origIdx, { length: e.target.value || null })}
-                        className="input-ferro font-mono w-24 py-1"
-                      />
-                    </td>
-                    <td className="text-center">
-                      <input
-                        type="checkbox"
-                        checked={col.nullable}
-                        onChange={(e) => updateCol(origIdx, { nullable: e.target.checked })}
-                        className="cursor-pointer"
-                      />
-                    </td>
-                    <td className="text-center">
-                      <input
-                        type="checkbox"
-                        checked={col.isPrimaryKey}
-                        onChange={(e) => updateCol(origIdx, { isPrimaryKey: e.target.checked })}
-                        className="cursor-pointer"
-                      />
-                    </td>
-                    <td>
-                      <input
-                        type="text"
-                        value={col.defaultValue ?? ''}
-                        placeholder="默认值"
-                        onChange={(e) => updateCol(origIdx, { defaultValue: e.target.value || null })}
-                        className="input-ferro font-mono w-28 py-1"
-                      />
-                    </td>
-                    <td>
-                      <input
-                        type="text"
-                        value={col.comment ?? ''}
-                        title={col.comment ?? ''}
-                        placeholder="字段备注"
-                        onChange={(e) => updateCol(origIdx, { comment: e.target.value || null })}
-                        className="input-ferro w-56 py-1"
-                      />
-                    </td>
-                    <td className="text-center">
-                      <button
-                        type="button"
-                        onClick={() => setColumns((prev) => prev.filter((_, i) => i !== origIdx))}
-                        className="p-1 rounded cursor-pointer"
-                        style={{ color: 'var(--danger)' }}
-                        title="删除字段"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {filteredColumns.map(({ col, origIdx }) => {
+                  const reorderDisabled =
+                    onlyCommented || fieldSearch.trim().length > 0;
+                  return (
+                    <tr key={origIdx}>
+                      <td>
+                        <input
+                          type="text"
+                          value={col.name}
+                          onChange={(e) => updateCol(origIdx, { name: e.target.value })}
+                          className="input-ferro font-mono w-36 py-1"
+                        />
+                      </td>
+                      <td style={{ overflow: 'visible' }}>
+                        <FerroCombobox
+                          value={col.dataType}
+                          options={typeOptions}
+                          onChange={(val) => updateCol(origIdx, { dataType: val })}
+                          uppercase
+                          mono
+                          compact
+                          className="w-36"
+                          menuMinWidth={210}
+                          placeholder="选择或输入类型"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          value={col.length ?? ''}
+                          placeholder="如 128"
+                          onChange={(e) => updateCol(origIdx, { length: e.target.value || null })}
+                          className="input-ferro font-mono w-24 py-1"
+                        />
+                      </td>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={col.nullable}
+                          onChange={(e) => updateCol(origIdx, { nullable: e.target.checked })}
+                          className="cursor-pointer"
+                        />
+                      </td>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={col.isPrimaryKey}
+                          onChange={(e) => updateCol(origIdx, { isPrimaryKey: e.target.checked })}
+                          className="cursor-pointer"
+                        />
+                      </td>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(col.autoIncrement)}
+                          onChange={(e) =>
+                            updateCol(origIdx, {
+                              autoIncrement: e.target.checked,
+                              ...(e.target.checked ? { nullable: false } : {}),
+                            })
+                          }
+                          className="cursor-pointer"
+                          title="自增 / IDENTITY"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          value={col.defaultValue ?? ''}
+                          placeholder="默认值"
+                          onChange={(e) =>
+                            updateCol(origIdx, { defaultValue: e.target.value || null })
+                          }
+                          className="input-ferro font-mono w-28 py-1"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          value={col.comment ?? ''}
+                          title={col.comment ?? ''}
+                          placeholder="字段备注"
+                          onChange={(e) => updateCol(origIdx, { comment: e.target.value || null })}
+                          className="input-ferro w-56 py-1"
+                        />
+                      </td>
+                      <td className="text-center">
+                        <div className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={reorderDisabled || origIdx === 0}
+                            onClick={() => moveColumn(origIdx, -1)}
+                            className="p-1 rounded cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                            style={{ color: 'var(--text-secondary)' }}
+                            title={reorderDisabled ? '筛选状态下暂不可调整字段顺序' : '上移字段'}
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reorderDisabled || origIdx === columns.length - 1}
+                            onClick={() => moveColumn(origIdx, 1)}
+                            className="p-1 rounded cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                            style={{ color: 'var(--text-secondary)' }}
+                            title={reorderDisabled ? '筛选状态下暂不可调整字段顺序' : '下移字段'}
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setColumns((prev) => prev.filter((_, i) => i !== origIdx))
+                            }
+                            className="p-1 rounded cursor-pointer"
+                            style={{ color: 'var(--danger)' }}
+                            title="删除字段"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {columns.length > 0 && filteredColumns.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
-                      未找到匹配「{fieldSearch.trim()}」的字段
+                    <td colSpan={9} className="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+                      {fieldSearch.trim()
+                        ? `未找到匹配「${fieldSearch.trim()}」的字段`
+                        : '当前没有带注释的字段'}
                     </td>
                   </tr>
                 )}
                 {columns.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
+                    <td colSpan={9} className="text-center py-10" style={{ color: 'var(--text-muted)' }}>
                       <div className="flex flex-col items-center gap-2.5">
                         <span>暂无字段，点击右上角「添加字段」或下方按钮开始定义表结构</span>
                         <button type="button" onClick={addColumn} className="btn-ferro">
@@ -787,6 +972,146 @@ export const TableDesignerView: React.FC<TableDesignerViewProps> = ({
                   <tr>
                     <td colSpan={5} className="text-center py-8" style={{ color: 'var(--text-muted)' }}>
                       暂无索引，点击右上角「新建索引」添加
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : subTab === 'fks' ? (
+          <div className="flex-1 min-h-0 overflow-auto nice-scroll">
+            <table className="ferro-table">
+              <thead>
+                <tr>
+                  <th>约束名</th>
+                  <th>本表字段 (逗号分隔)</th>
+                  <th>引用表名</th>
+                  <th>引用字段 (逗号分隔)</th>
+                  <th>ON DELETE</th>
+                  <th>ON UPDATE</th>
+                  <th style={{ width: 56, textAlign: 'center' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {foreignKeys.map((fk, idx) => (
+                  <tr key={idx}>
+                    <td>
+                      <input
+                        type="text"
+                        value={fk.name}
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                          )
+                        }
+                        className="input-ferro font-mono w-40 py-1"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={fk.columns.join(', ')}
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) =>
+                              i === idx
+                                ? {
+                                    ...x,
+                                    columns: e.target.value
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                        className="input-ferro font-mono w-40 py-1"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={fk.refTable}
+                        placeholder="如 users"
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, refTable: e.target.value } : x)),
+                          )
+                        }
+                        className="input-ferro font-mono w-36 py-1"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        value={fk.refColumns.join(', ')}
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) =>
+                              i === idx
+                                ? {
+                                    ...x,
+                                    refColumns: e.target.value
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                        className="input-ferro font-mono w-40 py-1"
+                      />
+                    </td>
+                    <td>
+                      <select
+                        value={fk.onDelete ?? 'RESTRICT'}
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, onDelete: e.target.value } : x)),
+                          )
+                        }
+                        className="input-ferro font-mono py-1"
+                      >
+                        <option value="RESTRICT">RESTRICT</option>
+                        <option value="NO ACTION">NO ACTION</option>
+                        <option value="CASCADE">CASCADE</option>
+                        <option value="SET NULL">SET NULL</option>
+                      </select>
+                    </td>
+                    <td>
+                      <select
+                        value={fk.onUpdate ?? 'RESTRICT'}
+                        onChange={(e) =>
+                          setForeignKeys((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, onUpdate: e.target.value } : x)),
+                          )
+                        }
+                        className="input-ferro font-mono py-1"
+                      >
+                        <option value="RESTRICT">RESTRICT</option>
+                        <option value="NO ACTION">NO ACTION</option>
+                        <option value="CASCADE">CASCADE</option>
+                        <option value="SET NULL">SET NULL</option>
+                      </select>
+                    </td>
+                    <td className="text-center">
+                      <button
+                        type="button"
+                        onClick={() => setForeignKeys((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1 rounded cursor-pointer"
+                        style={{ color: 'var(--danger)' }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {foreignKeys.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="text-center py-8" style={{ color: 'var(--text-muted)' }}>
+                      暂无外键约束，点击右上角「新建外键」添加
                     </td>
                   </tr>
                 )}

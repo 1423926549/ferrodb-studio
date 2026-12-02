@@ -1,11 +1,12 @@
-use crate::ddl::{generate_create_table_sql, quote_ident, quote_table_name};
+use crate::ddl::{generate_create_table_sql_ext, quote_ident, quote_table_name};
 use crate::drivers::{
     build_mutation_sql, effective_host_port, split_sql_statements, sql_preview_snippet,
     statement_expects_result_set, QueryCancelContext, RowStreamSink, SqlDatabaseDriver,
 };
 use crate::models::{
-    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
-    QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject, TableSchema,
+    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, ForeignKeyDef, IndexDef, ObjectTree,
+    PageQueryRequest, QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject,
+    TableSchema,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -484,6 +485,27 @@ impl SqlDatabaseDriver for OracleDriver {
             }
         }
 
+        if let Ok(fn_res) = conn
+            .query(
+                "SELECT OBJECT_NAME FROM ALL_OBJECTS \
+                 WHERE OWNER = :1 AND OBJECT_TYPE = 'FUNCTION' \
+                 ORDER BY OBJECT_NAME",
+                &[schema.into()],
+            )
+            .await
+        {
+            for row in &fn_res.rows {
+                if let Some(name) = row.get_string(0) {
+                    tables.push(TableObject {
+                        name: name.to_string(),
+                        kind: "function".to_string(),
+                        row_estimate: None,
+                        comment: None,
+                    });
+                }
+            }
+        }
+
         if let Ok(trg_res) = conn
             .query(
                 "SELECT TRIGGER_NAME, TABLE_NAME FROM ALL_TRIGGERS \
@@ -576,10 +598,28 @@ impl SqlDatabaseDriver for OracleDriver {
                 length,
                 nullable,
                 is_primary_key: is_pk,
+                auto_increment: false,
                 default_value,
                 comment,
             });
         }
+
+        let table_comment = if let Ok(tc_res) = conn
+            .query(
+                "SELECT COMMENTS FROM ALL_TAB_COMMENTS WHERE OWNER = :1 AND TABLE_NAME = :2 AND TABLE_TYPE = 'TABLE'",
+                &[schema.into(), tbl.into()],
+            )
+            .await
+        {
+            tc_res
+                .rows
+                .first()
+                .and_then(|r| r.get_string(0))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
         let idx_res = conn
             .query(
@@ -612,13 +652,63 @@ impl SqlDatabaseDriver for OracleDriver {
         let mut indexes: Vec<IndexDef> = idx_map.into_values().collect();
         indexes.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let ddl = generate_create_table_sql(DbDriver::Oracle, tbl, &columns, &indexes);
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        if let Ok(fk_res) = conn
+            .query(
+                "SELECT c.CONSTRAINT_NAME, cc.COLUMN_NAME, rcc.TABLE_NAME, rcc.COLUMN_NAME, c.DELETE_RULE \
+                 FROM ALL_CONSTRAINTS c \
+                 JOIN ALL_CONS_COLUMNS cc \
+                   ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME \
+                 JOIN ALL_CONS_COLUMNS rcc \
+                   ON c.R_OWNER = rcc.OWNER AND c.R_CONSTRAINT_NAME = rcc.CONSTRAINT_NAME AND cc.POSITION = rcc.POSITION \
+                 WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE = 'R' \
+                 ORDER BY c.CONSTRAINT_NAME, cc.POSITION",
+                &[schema.into(), tbl.into()],
+            )
+            .await
+        {
+            for row in &fk_res.rows {
+                let (Some(fk_name), Some(col_name), Some(ref_tbl), Some(ref_col)) = (
+                    row.get_string(0),
+                    row.get_string(1),
+                    row.get_string(2),
+                    row.get_string(3),
+                ) else {
+                    continue;
+                };
+                let on_delete = row.get_string(4).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                if let Some(existing) = foreign_keys.iter_mut().find(|f| f.name == fk_name) {
+                    existing.columns.push(col_name.to_string());
+                    existing.ref_columns.push(ref_col.to_string());
+                } else {
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name.to_string(),
+                        columns: vec![col_name.to_string()],
+                        ref_table: ref_tbl.to_string(),
+                        ref_columns: vec![ref_col.to_string()],
+                        on_delete,
+                        on_update: None,
+                    });
+                }
+            }
+        }
+
+        let ddl = generate_create_table_sql_ext(
+            DbDriver::Oracle,
+            tbl,
+            &columns,
+            &indexes,
+            &foreign_keys,
+            table_comment.as_deref(),
+        );
         Ok(TableSchema {
             database: schema.to_string(),
             table_name: tbl.to_string(),
             columns,
             indexes,
             ddl,
+            table_comment,
+            foreign_keys,
         })
     }
 
@@ -1000,6 +1090,7 @@ impl SqlDatabaseDriver for OracleDriver {
     ) -> Result<String> {
         let ddl_type = match object_kind {
             "procedure" => "PROCEDURE",
+            "function" => "FUNCTION",
             "trigger" => "TRIGGER",
             "view" => "VIEW",
             "table" => "TABLE",

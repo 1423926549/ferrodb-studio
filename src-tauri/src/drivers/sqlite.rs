@@ -1,11 +1,12 @@
-use crate::ddl::{generate_create_table_sql, quote_ident};
+use crate::ddl::{generate_create_table_sql_ext, quote_ident};
 use crate::drivers::{
     build_mutation_sql, split_sql_statements, sql_preview_snippet, statement_expects_result_set,
     QueryCancelContext, RowStreamSink, SqlDatabaseDriver,
 };
 use crate::models::{
-    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, IndexDef, ObjectTree, PageQueryRequest,
-    QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject, TableSchema,
+    ColumnDef, ConnectionConfig, DatabaseNode, DbDriver, ForeignKeyDef, IndexDef, ObjectTree,
+    PageQueryRequest, QueryColumnMeta, QueryResult, RowMutation, StatementResult, TableObject,
+    TableSchema,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -207,6 +208,18 @@ impl SqlDatabaseDriver for SqliteDriver {
     }
 
     async fn get_table_schema(&self, _database: Option<&str>, table_name: &str) -> Result<TableSchema> {
+        let stored_ddl: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
+        )
+        .bind(table_name)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let has_autoinc_kw = stored_ddl
+            .as_deref()
+            .map(|s| s.to_ascii_uppercase().contains("AUTOINCREMENT"))
+            .unwrap_or(false);
+
         let pragma_sql = format!("PRAGMA table_info({})", quote_ident(DbDriver::Sqlite, table_name));
         let col_rows = sqlx::query(&pragma_sql).fetch_all(&self.pool).await?;
 
@@ -217,12 +230,14 @@ impl SqlDatabaseDriver for SqliteDriver {
             let notnull: i64 = r.try_get("notnull")?;
             let pk: i64 = r.try_get("pk")?;
             let dflt: Option<String> = r.try_get("dflt_value")?;
+            let auto_increment = pk > 0 && has_autoinc_kw;
             columns.push(ColumnDef {
                 name,
                 data_type: if data_type.is_empty() { "TEXT".to_string() } else { data_type },
                 length: None,
                 nullable: notnull == 0 && pk == 0,
                 is_primary_key: pk > 0,
+                auto_increment,
                 default_value: dflt,
                 comment: None,
             });
@@ -248,16 +263,42 @@ impl SqlDatabaseDriver for SqliteDriver {
             });
         }
 
-        let stored_ddl: Option<String> = sqlx::query_scalar(
-            "SELECT sql FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
-        )
-        .bind(table_name)
-        .fetch_optional(&self.pool)
-        .await?
-        .flatten();
+        let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
+        let fk_list_sql = format!("PRAGMA foreign_key_list({})", quote_ident(DbDriver::Sqlite, table_name));
+        if let Ok(fk_rows) = sqlx::query(&fk_list_sql).fetch_all(&self.pool).await {
+            for r in &fk_rows {
+                let id: i64 = r.try_get("id").unwrap_or(0);
+                let ref_tbl: String = r.try_get("table").unwrap_or_default();
+                let from_col: String = r.try_get("from").unwrap_or_default();
+                let to_col: String = r.try_get::<Option<String>, _>("to").ok().flatten().unwrap_or_default();
+                let on_update: Option<String> = r.try_get("on_update").ok();
+                let on_delete: Option<String> = r.try_get("on_delete").ok();
+                let fk_name = format!("fk_{id}");
+                if let Some(existing) = foreign_keys.iter_mut().find(|f| f.name == fk_name) {
+                    existing.columns.push(from_col);
+                    existing.ref_columns.push(to_col);
+                } else {
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name,
+                        columns: vec![from_col],
+                        ref_table: ref_tbl,
+                        ref_columns: vec![to_col],
+                        on_delete: on_delete.filter(|s| !s.is_empty()),
+                        on_update: on_update.filter(|s| !s.is_empty()),
+                    });
+                }
+            }
+        }
 
         let ddl = stored_ddl.unwrap_or_else(|| {
-            generate_create_table_sql(DbDriver::Sqlite, table_name, &columns, &indexes)
+            generate_create_table_sql_ext(
+                DbDriver::Sqlite,
+                table_name,
+                &columns,
+                &indexes,
+                &foreign_keys,
+                None,
+            )
         });
 
         Ok(TableSchema {
@@ -266,6 +307,8 @@ impl SqlDatabaseDriver for SqliteDriver {
             columns,
             indexes,
             ddl,
+            table_comment: None,
+            foreign_keys,
         })
     }
 

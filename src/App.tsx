@@ -3,6 +3,7 @@ import { check, type Update } from '@tauri-apps/plugin-updater';
 import { AlertTriangle, Database, Plus } from 'lucide-react';
 import {
   api,
+  buildCallFunctionSql,
   buildCallProcedureSql,
   buildDropDatabaseSql,
   buildDropTableSql,
@@ -793,6 +794,24 @@ export const App: React.FC = () => {
     setTabs((prev) => prev.filter((t) => !predicate(t)));
   }, []);
 
+  const handleReorderTabs = useCallback((fromIndex: number, toIndex: number) => {
+    setTabs((prev) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex >= prev.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
+      }
+      const next = [...prev];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return next;
+    });
+  }, []);
+
   const handleDropDatabase = useCallback(
     (conn: ConnectionConfig, database: string) => {
       const sql = buildDropDatabaseSql(conn.driver, database);
@@ -868,6 +887,7 @@ export const App: React.FC = () => {
         table: '数据表',
         view: '视图',
         procedure: '存储过程',
+        function: '函数',
         trigger: '触发器',
         event: '事件',
       };
@@ -1020,6 +1040,7 @@ export const App: React.FC = () => {
         table: '表',
         view: '视图',
         procedure: '过程',
+        function: '函数',
         trigger: '触发器',
         event: '事件',
       };
@@ -1047,15 +1068,25 @@ export const App: React.FC = () => {
     [openSqlTab],
   );
 
+  const handleCallFunction = useCallback(
+    (conn: ConnectionConfig, database: string, funcName: string) => {
+      setActiveConnId(conn.id);
+      const sql = buildCallFunctionSql(conn.driver, database, funcName);
+      openSqlTab(conn, database, sql, `调用函数 · ${funcName}`);
+    },
+    [openSqlTab],
+  );
+
   const handleNewObject = useCallback(
     (
       conn: ConnectionConfig,
       database: string,
-      objectKind: 'procedure' | 'trigger' | 'event',
+      objectKind: 'procedure' | 'function' | 'trigger' | 'event',
     ) => {
       setActiveConnId(conn.id);
       const titleMap = {
         procedure: `新建存储过程 · ${database}`,
+        function: `新建函数 · ${database}`,
         trigger: `新建触发器 · ${database}`,
         event: `新建事件 · ${database}`,
       };
@@ -1295,9 +1326,20 @@ export const App: React.FC = () => {
             if (tableCmdCount >= 300) break;
             tableCmdCount += 1;
             const kind = t.kind;
-            if (kind === 'procedure' || kind === 'trigger' || kind === 'event') {
+            if (
+              kind === 'procedure' ||
+              kind === 'function' ||
+              kind === 'trigger' ||
+              kind === 'event'
+            ) {
               const groupLabel =
-                kind === 'procedure' ? '存储过程' : kind === 'trigger' ? '触发器' : '事件';
+                kind === 'procedure'
+                  ? '存储过程'
+                  : kind === 'function'
+                    ? '函数'
+                    : kind === 'trigger'
+                      ? '触发器'
+                      : '事件';
               cmds.push({
                 id: `${kind}-${c.id}-${db.name}-${t.name}`,
                 label: `${c.name} / ${db.name} → ${t.name}`,
@@ -1549,6 +1591,7 @@ export const App: React.FC = () => {
           }}
           onOpenObjectDefinition={handleOpenObjectDefinition}
           onCallProcedure={handleCallProcedure}
+          onCallFunction={handleCallFunction}
           onNewObject={handleNewObject}
           onNewDatabase={(conn) => {
             setActiveConnId(conn.id);
@@ -1611,6 +1654,7 @@ export const App: React.FC = () => {
                 const picked = tabs.find((t) => t.id === id);
                 if (picked) setActiveConnId(picked.connectionId);
               }}
+              onReorderTabs={handleReorderTabs}
               onCloseTab={handleCloseTab}
               onCloseOtherTabs={handleCloseOtherTabs}
               onCloseLeftTabs={handleCloseLeftTabs}
@@ -1670,6 +1714,7 @@ export const App: React.FC = () => {
                   {tab.kind === 'data' && tab.tableName && (
                     <DataGridView
                       tabId={tab.id}
+                      isActive={isVisible}
                       conn={tabConn}
                       database={tab.database}
                       tableName={tab.tableName}

@@ -105,7 +105,7 @@ pub struct TestConnectionResult {
 #[serde(rename_all = "camelCase")]
 pub struct TableObject {
     pub name: String,
-    pub kind: String, // "table" | "view" | "procedure" | "trigger" | "event"
+    pub kind: String, // "table" | "view" | "procedure" | "function" | "trigger" | "event"
     pub row_estimate: Option<i64>,
     #[serde(default)]
     pub comment: Option<String>,
@@ -140,6 +140,8 @@ pub struct ColumnDef {
     pub length: Option<String>,
     pub nullable: bool,
     pub is_primary_key: bool,
+    #[serde(default)]
+    pub auto_increment: bool,
     pub default_value: Option<String>,
     pub comment: Option<String>,
 }
@@ -153,6 +155,19 @@ pub struct IndexDef {
     pub method: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    #[serde(default)]
+    pub on_delete: Option<String>,
+    #[serde(default)]
+    pub on_update: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableSchema {
@@ -161,6 +176,10 @@ pub struct TableSchema {
     pub columns: Vec<ColumnDef>,
     pub indexes: Vec<IndexDef>,
     pub ddl: String,
+    #[serde(default)]
+    pub table_comment: Option<String>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +300,14 @@ pub struct DdlPreviewRequest {
     pub desired_columns: Vec<ColumnDef>,
     pub original_indexes: Vec<IndexDef>,
     pub desired_indexes: Vec<IndexDef>,
+    #[serde(default)]
+    pub original_table_comment: Option<String>,
+    #[serde(default)]
+    pub desired_table_comment: Option<String>,
+    #[serde(default)]
+    pub original_foreign_keys: Vec<ForeignKeyDef>,
+    #[serde(default)]
+    pub desired_foreign_keys: Vec<ForeignKeyDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

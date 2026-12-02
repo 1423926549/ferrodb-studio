@@ -1428,6 +1428,7 @@ fn build_auto_create_columns(driver_kind: DbDriver, col_names: &[String]) -> Vec
             length: None,
             nullable: true,
             is_primary_key: false,
+            auto_increment: false,
             default_value: None,
             comment: None,
         })
