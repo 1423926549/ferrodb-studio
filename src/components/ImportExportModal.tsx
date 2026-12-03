@@ -13,6 +13,7 @@ import {
   Layers,
   Loader2,
   OctagonX,
+  Table2,
   Upload,
   X,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import type {
   CsvDelimiter,
   CsvExportNullMode,
   CsvNullMode,
+  CsvPreviewResult,
   ExportResultSnapshot,
   ImportMode,
   JsonExportMode,
@@ -99,11 +101,14 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
   const [jsonMode, setJsonMode] = useState<JsonExportMode>('object');
   const [csvExportNullMode, setCsvExportNullMode] = useState<CsvExportNullMode>('empty');
 
-  // Import state (unified across CSV / JSON / SQL)
+  // Import state (unified across CSV / JSON / SQL / XLSX)
   const [importPath, setImportPath] = useState('');
   const [importMode, setImportMode] = useState<ImportMode>('append');
   const [csvNullMode, setCsvNullMode] = useState<CsvNullMode>('auto');
   const [csvDelimiter, setCsvDelimiter] = useState<CsvDelimiter>('comma');
+  const [xlsxSheets, setXlsxSheets] = useState<string[]>([]);
+  const [selectedSheet, setSelectedSheet] = useState<string>('');
+  const [xlsxPreview, setXlsxPreview] = useState<CsvPreviewResult | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<TransferProgressEvent | null>(null);
@@ -154,6 +159,9 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
     setImportMode('append');
     setCsvNullMode('auto');
     setCsvDelimiter('comma');
+    setXlsxSheets([]);
+    setSelectedSheet('');
+    setXlsxPreview(null);
     setAdvancedOpen(false);
     setProgress(null);
     setCancelling(false);
@@ -213,6 +221,35 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
   const handleSelectFormat = (nextFmt: TransferFormat) => {
     setFormat(nextFmt);
     setImportPath('');
+    setXlsxSheets([]);
+    setSelectedSheet('');
+    setXlsxPreview(null);
+  };
+
+  const loadExcelPreview = async (filePath: string, sheetOpt?: string) => {
+    try {
+      const prev = await api.previewCsvImport({
+        connectionId: conn.id,
+        database: dbName,
+        tableName: selectedTable || undefined,
+        inputPath: filePath,
+        csvNullMode,
+        sheetName: sheetOpt || undefined,
+      });
+      setXlsxPreview(prev);
+      const sheets = prev.sheetNames ?? [];
+      setXlsxSheets(sheets);
+      if (sheetOpt && sheets.includes(sheetOpt)) {
+        setSelectedSheet(sheetOpt);
+      } else {
+        setSelectedSheet(sheets[0] ?? '');
+      }
+    } catch (err) {
+      setXlsxPreview(null);
+      setXlsxSheets([]);
+      setSelectedSheet('');
+      onNotify(`读取 Excel 工作表预览失败: ${String(err)}`, true);
+    }
   };
 
   const handlePickImportFile = async () => {
@@ -220,6 +257,10 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
       csv: {
         title: '选择 CSV / TSV 数据文件',
         filters: [{ name: 'CSV / TSV', extensions: ['csv', 'tsv', 'txt'] }],
+      },
+      xlsx: {
+        title: '选择 Excel 工作簿',
+        filters: [{ name: 'Excel', extensions: ['xlsx', 'xls'] }],
       },
       json: {
         title: '选择 JSON 数据文件',
@@ -234,6 +275,9 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
     const picked = await api.pickOpenFile(spec.title, spec.filters);
     if (!picked) return;
     setImportPath(picked);
+    if (format === 'xlsx') {
+      await loadExcelPreview(picked);
+    }
   };
 
   const handleCancelTask = async () => {
@@ -268,6 +312,11 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
         const dumpBase = (dbName || conn.name || 'database').replace(/[/\\:*?"<>|]/g, '_');
         outPath = await api.pickSaveFile('选择整库 SQL 保存位置', `${dumpBase}_dump.sql`, [
           { name: 'SQL', extensions: ['sql'] },
+        ]);
+      } else if (format === 'xlsx') {
+        const dumpBase = (dbName || conn.name || 'database').replace(/[/\\:*?"<>|]/g, '_');
+        outPath = await api.pickSaveFile('选择 Excel 导出保存位置', `${dumpBase}.xlsx`, [
+          { name: 'Excel', extensions: ['xlsx'] },
         ]);
       } else {
         outPath = await api.pickDirectory('选择导出保存文件夹（每张表生成一个独立文件）');
@@ -401,10 +450,11 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
         tableName: format === 'sql' ? undefined : selectedTable,
         format,
         inputPath: importPath,
-        csvNullMode: format === 'csv' ? csvNullMode : undefined,
+        csvNullMode: format === 'csv' || format === 'xlsx' ? csvNullMode : undefined,
         csvDelimiter: format === 'csv' ? csvDelimiter : undefined,
         importMode: format === 'sql' ? undefined : importMode,
         createTable: false,
+        sheetName: format === 'xlsx' && selectedSheet ? selectedSheet : undefined,
         taskId,
       });
       onNotify(res.message);
@@ -428,6 +478,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
 
   const renderFormatIcon = (fmt: TransferFormat) => {
     if (fmt === 'csv') return <FileSpreadsheet size={13} />;
+    if (fmt === 'xlsx') return <Table2 size={13} />;
     if (fmt === 'json') return <FileJson size={13} />;
     return <FileCode2 size={13} />;
   };
@@ -529,6 +580,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
               {(
                 [
                   ['csv', 'CSV (.csv)'],
+                  ['xlsx', 'Excel (.xlsx)'],
                   ['json', 'JSON (.json)'],
                   ['sql', 'SQL 脚本 (.sql)'],
                 ] as const
@@ -681,7 +733,9 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {format === 'sql'
                   ? 'SQL 格式将把所选表的建表 DDL 与数据合并输出为单个 .sql 文件。'
-                  : `将选择一个目标文件夹，按表名分别生成独立的 .${format} 文件。`}
+                  : format === 'xlsx'
+                    ? 'Excel 格式将生成单个 .xlsx 工作簿，每张选中的数据表独立为一个 Sheet。'
+                    : `将选择一个目标文件夹，按表名分别生成独立的 .${format} 文件。`}
               </div>
             </div>
           )}
@@ -870,11 +924,47 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                   <span>{importPath ? '重新选择' : '选择文件...'}</span>
                 </button>
               </div>
+
+              {format === 'xlsx' && importPath && xlsxSheets.length > 0 && (
+                <div
+                  className="p-2.5 rounded-xl border space-y-2"
+                  style={{
+                    background: 'var(--surface-bg)',
+                    borderColor: 'var(--border-color)',
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      选择导入工作表 (Sheet)
+                    </span>
+                    {xlsxPreview && (
+                      <span className="font-mono text-[11px]" style={{ color: 'var(--accent)' }}>
+                        {xlsxPreview.headers.length} 列 · {xlsxPreview.totalRows.toLocaleString()} 行
+                      </span>
+                    )}
+                  </div>
+                  <FerroSelect
+                    value={selectedSheet}
+                    options={xlsxSheets.map((s) => ({ value: s, label: s }))}
+                    onChange={(nextSheet) => {
+                      setSelectedSheet(nextSheet);
+                      void loadExcelPreview(importPath, nextSheet);
+                    }}
+                    mono
+                    className="w-full"
+                  />
+                  {xlsxPreview && xlsxPreview.headers.length > 0 && (
+                    <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+                      表头列：{xlsxPreview.headers.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
           {/* Collapsible Advanced Options (CSV Import / CSV Export) */}
-          {format === 'csv' && (
+          {(format === 'csv' || (format === 'xlsx' && mode === 'import')) && (
             <div
               className="rounded-xl border overflow-hidden"
               style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
@@ -890,7 +980,11 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                   <span>高级选项</span>
                 </span>
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {mode === 'import' ? '分隔符、空值识别规则' : 'CSV 空值编码'}
+                  {mode === 'import'
+                    ? format === 'xlsx'
+                      ? '空值识别规则'
+                      : '分隔符、空值识别规则'
+                    : 'CSV 空值编码'}
                 </span>
               </button>
 
@@ -902,21 +996,23 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                   {mode === 'import' ? (
                     <>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-1">
-                          <span className="block" style={{ color: 'var(--text-secondary)' }}>
-                            字段分隔符
-                          </span>
-                          <FerroSelect
-                            value={csvDelimiter}
-                            options={[
-                              { value: 'comma', label: '逗号 (,)' },
-                              { value: 'tab', label: '制表符 (Tab)' },
-                              { value: 'semicolon', label: '分号 (;)' },
-                            ]}
-                            onChange={(val) => setCsvDelimiter(val as CsvDelimiter)}
-                            className="w-full"
-                          />
-                        </div>
+                        {format === 'csv' && (
+                          <div className="space-y-1">
+                            <span className="block" style={{ color: 'var(--text-secondary)' }}>
+                              字段分隔符
+                            </span>
+                            <FerroSelect
+                              value={csvDelimiter}
+                              options={[
+                                { value: 'comma', label: '逗号 (,)' },
+                                { value: 'tab', label: '制表符 (Tab)' },
+                                { value: 'semicolon', label: '分号 (;)' },
+                              ]}
+                              onChange={(val) => setCsvDelimiter(val as CsvDelimiter)}
+                              className="w-full"
+                            />
+                          </div>
+                        )}
                         <div className="space-y-1">
                           <span className="block" style={{ color: 'var(--text-secondary)' }}>
                             空值 (NULL) 识别
@@ -936,7 +1032,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                         </div>
                       </div>
                       <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        自动去除 Excel UTF-8 BOM；按 500 行/批在事务内写入，失败自动回滚。
+                        按 500 行/批在事务内写入，失败自动回滚。
                       </div>
                     </>
                   ) : (
@@ -1078,7 +1174,9 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
                   ? !usingSnapshot && exportScope === 'multi'
                     ? format === 'sql'
                       ? '选择保存路径并导出 SQL'
-                      : '选择保存文件夹并批量导出'
+                      : format === 'xlsx'
+                        ? '选择保存路径并导出 Excel'
+                        : '选择保存文件夹并批量导出'
                     : '选择保存路径并导出'
                   : format === 'sql'
                     ? '执行 SQL 导入'

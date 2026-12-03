@@ -236,6 +236,7 @@ export const api = {
     tableName?: string;
     inputPath: string;
     csvNullMode?: CsvNullMode;
+    sheetName?: string;
   }) => invoke<CsvPreviewResult>('preview_csv_import', { req }),
 
   importData: (req: {
@@ -248,6 +249,7 @@ export const api = {
     csvDelimiter?: CsvDelimiter;
     importMode?: ImportMode;
     createTable?: boolean;
+    sheetName?: string;
     taskId?: string;
   }) => invoke<ImportResult>('import_data', { req }),
   cancelTransfer: (taskId: string) => invoke<boolean>('cancel_transfer', { taskId }),

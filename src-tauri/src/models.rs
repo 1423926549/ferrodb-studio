@@ -371,6 +371,7 @@ pub enum TransferFormat {
     Csv,
     Json,
     Sql,
+    Xlsx,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,6 +437,8 @@ pub struct ImportRequest {
     #[serde(default)]
     pub create_table: Option<bool>,
     #[serde(default)]
+    pub sheet_name: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
 }
 
@@ -464,6 +467,8 @@ pub struct CsvPreviewRequest {
     pub input_path: String,
     #[serde(default)]
     pub csv_null_mode: Option<String>,
+    #[serde(default)]
+    pub sheet_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +478,8 @@ pub struct CsvPreviewResult {
     pub target_types: Vec<Option<String>>,
     pub rows: Vec<Vec<Value>>,
     pub total_rows: usize,
+    #[serde(default)]
+    pub sheet_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

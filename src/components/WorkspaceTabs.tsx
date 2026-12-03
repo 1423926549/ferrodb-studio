@@ -4,7 +4,9 @@ import {
   ArrowLeftToLine,
   ArrowRightToLine,
   Database,
+  GitCompareArrows,
   Layers,
+  Network,
   Plus,
   Server,
   Table2,
@@ -93,6 +95,10 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
         return <Server size={14} />;
       case 'db-overview':
         return <Database size={14} />;
+      case 'schema-diff':
+        return <GitCompareArrows size={14} />;
+      case 'er-diagram':
+        return <Network size={14} />;
     }
   };
 

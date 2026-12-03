@@ -6,6 +6,8 @@ use crate::models::{
     TransferProgressEvent,
 };
 use anyhow::{Context, Result};
+use calamine::{open_workbook_auto, Data as XlsxData, Reader as XlsxReader};
+use rust_xlsxwriter::{Format as XlsxFormat, Workbook as XlsxWorkbook, Worksheet as XlsxWorksheet};
 use serde::Deserializer;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -220,6 +222,70 @@ pub fn run_export_result_set(req: &ExportResultSetRequest) -> Result<ExportResul
     )
 }
 
+fn sanitize_sheet_name(raw: &str, used_lower: &mut HashSet<String>) -> String {
+    let mut cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
+        .collect();
+    cleaned = cleaned.trim_matches('\'').trim().to_string();
+    if cleaned.is_empty() {
+        cleaned = "Sheet".to_string();
+    }
+    let truncate_chars = |s: &str, max_chars: usize| -> String {
+        s.chars().take(max_chars).collect()
+    };
+    let mut base = truncate_chars(&cleaned, 31);
+    if base.is_empty() {
+        base = "Sheet".to_string();
+    }
+    let mut candidate = base.clone();
+    let mut seq = 2usize;
+    while !used_lower.insert(candidate.to_lowercase()) {
+        let suffix = format!("_{seq}");
+        let prefix = truncate_chars(&base, 31usize.saturating_sub(suffix.len()));
+        candidate = format!("{prefix}{suffix}");
+        seq += 1;
+    }
+    candidate
+}
+
+fn write_json_cell_to_xlsx(ws: &mut XlsxWorksheet, row: u32, col: u16, val: &Value) -> Result<()> {
+    match val {
+        Value::Null => {}
+        Value::Bool(b) => {
+            ws.write_boolean(row, col, *b)?;
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                // Preserve integers > 2^53 cleanly as string so IDs/snowflakes never lose precision in Excel
+                if i.abs() > 9_007_199_254_740_991 {
+                    ws.write_string(row, col, i.to_string())?;
+                } else {
+                    ws.write_number(row, col, i as f64)?;
+                }
+            } else if let Some(u) = n.as_u64() {
+                if u > 9_007_199_254_740_991 {
+                    ws.write_string(row, col, u.to_string())?;
+                } else {
+                    ws.write_number(row, col, u as f64)?;
+                }
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                ws.write_number(row, col, f)?;
+            } else {
+                ws.write_string(row, col, n.to_string())?;
+            }
+        }
+        Value::String(s) => {
+            ws.write_string(row, col, s)?;
+        }
+        other => {
+            ws.write_string(row, col, other.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 enum ExportWriterBackend {
     Csv {
         writer: csv::Writer<CountingWriter<BufWriter<File>>>,
@@ -236,6 +302,11 @@ enum ExportWriterBackend {
         driver_kind: DbDriver,
         qtable: String,
         cols_joined: String,
+    },
+    Xlsx {
+        workbook: Box<XlsxWorkbook>,
+        output_path: String,
+        header_format: XlsxFormat,
     },
 }
 
@@ -272,20 +343,24 @@ impl ExportStreamWriter {
                 fs::create_dir_all(parent)?;
             }
         }
-        let file = File::create(output_path)
-            .with_context(|| format!("创建导出文件失败: {output_path}"))?;
         let bytes_written = Arc::new(AtomicU64::new(0));
-        let buf = CountingWriter::new(
-            BufWriter::with_capacity(IO_BUFFER_BYTES, file),
-            bytes_written.clone(),
-        );
+
+        let open_buf = || -> Result<CountingWriter<BufWriter<File>>> {
+            let file = File::create(output_path)
+                .with_context(|| format!("创建导出文件失败: {output_path}"))?;
+            Ok(CountingWriter::new(
+                BufWriter::with_capacity(IO_BUFFER_BYTES, file),
+                bytes_written.clone(),
+            ))
+        };
 
         let backend = match format {
             TransferFormat::Csv => ExportWriterBackend::Csv {
-                writer: csv::Writer::from_writer(buf),
+                writer: csv::Writer::from_writer(open_buf()?),
                 null_mode: csv_null_mode.unwrap_or("backslash_n").to_string(),
             },
             TransferFormat::Json => {
+                let buf = open_buf()?;
                 if json_mode.unwrap_or("object") == "rows" {
                     ExportWriterBackend::JsonRows { writer: buf }
                 } else {
@@ -293,7 +368,7 @@ impl ExportStreamWriter {
                 }
             }
             TransferFormat::Sql => {
-                let mut writer = buf;
+                let mut writer = open_buf()?;
                 if let Some(ddl) = create_table_ddl {
                     writeln!(writer, "{ddl}\n")?;
                 }
@@ -308,6 +383,11 @@ impl ExportStreamWriter {
                     cols_joined: String::new(),
                 }
             }
+            TransferFormat::Xlsx => ExportWriterBackend::Xlsx {
+                workbook: Box::new(XlsxWorkbook::new()),
+                output_path: output_path.to_string(),
+                header_format: XlsxFormat::new().set_bold(),
+            },
         };
 
         let now = Instant::now();
@@ -371,6 +451,21 @@ impl ExportStreamWriter {
             ExportWriterBackend::Sql { writer, .. } => {
                 writer.flush()?;
             }
+            ExportWriterBackend::Xlsx {
+                workbook,
+                output_path,
+                ..
+            } => {
+                if workbook.worksheet_from_index(0).is_err() {
+                    workbook.add_worksheet();
+                }
+                workbook
+                    .save(output_path.as_str())
+                    .with_context(|| format!("保存 Excel 文件失败: {output_path}"))?;
+                if let Ok(meta) = fs::metadata(output_path.as_str()) {
+                    self.bytes_written.store(meta.len(), Ordering::Relaxed);
+                }
+            }
         }
 
         Ok(self.rows_written)
@@ -421,6 +516,20 @@ impl RowStreamSink for ExportStreamWriter {
                     .collect();
                 *cols_joined = qcols.join(", ");
             }
+            ExportWriterBackend::Xlsx {
+                workbook,
+                header_format,
+                ..
+            } => {
+                let ws = workbook.add_worksheet();
+                ws.set_name("Sheet1")?;
+                for (col_idx, name) in col_names.iter().enumerate() {
+                    let c = u16::try_from(col_idx)
+                        .context("列数超出 Excel 工作表最大限制 (16,384 列)")?;
+                    ws.write_string_with_format(0, c, name, header_format)?;
+                }
+                ws.set_freeze_panes(1, 0)?;
+            }
         }
         self.col_names = col_names;
         self.columns_written = true;
@@ -469,6 +578,21 @@ impl RowStreamSink for ExportStreamWriter {
                     "INSERT INTO {qtable} ({cols_joined}) VALUES ({});",
                     vals.join(", ")
                 )?;
+            }
+            ExportWriterBackend::Xlsx { workbook, .. } => {
+                let excel_row = u32::try_from(self.rows_written + 1)
+                    .ok()
+                    .filter(|&r| r <= 1_048_575)
+                    .context("数据行数超出 Excel 单个工作表上限 (1,048,576 行)")?;
+                let ws = workbook
+                    .worksheet_from_index(0)
+                    .context("Excel 工作表未初始化")?;
+                for (col_idx, val) in row.iter().enumerate() {
+                    if col_idx > u16::MAX as usize {
+                        break;
+                    }
+                    write_json_cell_to_xlsx(ws, excel_row, col_idx as u16, val)?;
+                }
             }
         }
 
@@ -905,6 +1029,222 @@ async fn run_multi_table_export(
         est
     };
 
+    if req.format == TransferFormat::Xlsx {
+        if let Some(parent) = Path::new(&req.output_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        struct MultiXlsxTableSink<'a> {
+            ws: &'a mut XlsxWorksheet,
+            header_format: &'a XlsxFormat,
+            columns_seen: bool,
+            table_idx: usize,
+            table_count: usize,
+            table_name: &'a str,
+            base_rows: usize,
+            table_rows: usize,
+            grand_total_rows: Option<u64>,
+            start: Instant,
+            last_emit: Instant,
+            task_id: &'a str,
+            progress_cb: Option<&'a ProgressCallback>,
+        }
+
+        impl<'a> RowStreamSink for MultiXlsxTableSink<'a> {
+            fn on_columns(&mut self, columns: Vec<QueryColumnMeta>) -> Result<()> {
+                if self.columns_seen {
+                    return Ok(());
+                }
+                for (col_idx, c) in columns.iter().enumerate() {
+                    let col_u16 = u16::try_from(col_idx)
+                        .context("列数超出 Excel 工作表最大限制 (16,384 列)")?;
+                    self.ws
+                        .write_string_with_format(0, col_u16, &c.name, self.header_format)?;
+                }
+                self.ws.set_freeze_panes(1, 0)?;
+                self.columns_seen = true;
+                Ok(())
+            }
+
+            fn on_row(&mut self, row: Vec<Value>) -> Result<()> {
+                let excel_row = u32::try_from(self.table_rows + 1)
+                    .ok()
+                    .filter(|&r| r <= 1_048_575)
+                    .context("单表行数超出 Excel 工作表上限 (1,048,576 行)")?;
+                for (col_idx, val) in row.iter().enumerate() {
+                    if col_idx > u16::MAX as usize {
+                        break;
+                    }
+                    write_json_cell_to_xlsx(self.ws, excel_row, col_idx as u16, val)?;
+                }
+                self.table_rows += 1;
+                if self.table_rows == 1
+                    || self.last_emit.elapsed().as_millis() as u64 >= PROGRESS_INTERVAL_MS
+                {
+                    self.last_emit = Instant::now();
+                    let total_done = self.base_rows + self.table_rows;
+                    emit_progress(
+                        self.progress_cb,
+                        self.task_id,
+                        "export",
+                        "running",
+                        total_done,
+                        self.grand_total_rows,
+                        None,
+                        None,
+                        self.start.elapsed().as_millis() as u64,
+                        format!(
+                            "正在导出 ({}/{}) {} · 已写入 {} 行",
+                            self.table_idx + 1,
+                            self.table_count,
+                            self.table_name,
+                            total_done
+                        ),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let mut workbook = XlsxWorkbook::new();
+        let header_format = XlsxFormat::new().set_bold();
+        let mut used_sheet_names = HashSet::new();
+        let mut cumulative_rows = 0usize;
+
+        for (idx, tbl) in tables.iter().enumerate() {
+            if cancel
+                .as_deref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
+                emit_progress(
+                    progress_cb.as_ref(),
+                    &task_id,
+                    "export",
+                    "cancelled",
+                    cumulative_rows,
+                    grand_total_opt,
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                    "导出任务已取消",
+                );
+                anyhow::bail!("已取消导出任务");
+            }
+
+            let sheet_name = sanitize_sheet_name(tbl, &mut used_sheet_names);
+            let table_schema = driver.get_table_schema(req.database.as_deref(), tbl).await.ok();
+            let qtable = quote_table_name(driver_kind, req.database.as_deref(), tbl);
+            let sql = format!("SELECT * FROM {qtable}");
+
+            let (table_rows_done, seen_cols) = {
+                let ws = workbook.add_worksheet();
+                ws.set_name(&sheet_name)?;
+                let mut sink = MultiXlsxTableSink {
+                    ws,
+                    header_format: &header_format,
+                    columns_seen: false,
+                    table_idx: idx,
+                    table_count,
+                    table_name: tbl,
+                    base_rows: cumulative_rows,
+                    table_rows: 0,
+                    grand_total_rows: grand_total_opt,
+                    start,
+                    last_emit: Instant::now(),
+                    task_id: &task_id,
+                    progress_cb: progress_cb.as_ref(),
+                };
+                if let Err(err) = driver
+                    .stream_query(req.database.as_deref(), &sql, cancel.clone(), &mut sink)
+                    .await
+                {
+                    let partial_rows = sink.table_rows;
+                    let is_cancelled = cancel
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false);
+                    emit_progress(
+                        progress_cb.as_ref(),
+                        &task_id,
+                        "export",
+                        if is_cancelled { "cancelled" } else { "error" },
+                        cumulative_rows + partial_rows,
+                        grand_total_opt,
+                        None,
+                        None,
+                        start.elapsed().as_millis() as u64,
+                        if is_cancelled {
+                            "导出任务已取消".to_string()
+                        } else {
+                            format!("导出表 {tbl} 失败: {err:#}")
+                        },
+                    );
+                    return Err(err);
+                }
+                (sink.table_rows, sink.columns_seen)
+            };
+
+            if !seen_cols {
+                if let Some(schema) = table_schema {
+                    if let Ok(ws) = workbook.worksheet_from_index(idx) {
+                        for (col_idx, c) in schema.columns.iter().enumerate() {
+                            if let Ok(col_u16) = u16::try_from(col_idx) {
+                                ws.write_string_with_format(0, col_u16, &c.name, &header_format)?;
+                            }
+                        }
+                        ws.set_freeze_panes(1, 0)?;
+                    }
+                }
+            }
+
+            cumulative_rows += table_rows_done;
+            emit_progress(
+                progress_cb.as_ref(),
+                &task_id,
+                "export",
+                "running",
+                cumulative_rows,
+                grand_total_opt,
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+                format!(
+                    "已完成 ({}/{}) {} · 累计写入 {} 行",
+                    idx + 1,
+                    table_count,
+                    tbl,
+                    cumulative_rows
+                ),
+            );
+        }
+
+        workbook
+            .save(&req.output_path)
+            .with_context(|| format!("保存 Excel 文件失败: {}", req.output_path))?;
+        let bytes_total = fs::metadata(&req.output_path).map(|m| m.len()).ok();
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        emit_progress(
+            progress_cb.as_ref(),
+            &task_id,
+            "export",
+            "done",
+            cumulative_rows,
+            Some(cumulative_rows as u64),
+            bytes_total,
+            bytes_total,
+            elapsed_ms,
+            format!("Excel 批量导出完成 · 共 {table_count} 张表（Sheet），{cumulative_rows} 行"),
+        );
+        return Ok(ExportResult {
+            rows_exported: cumulative_rows,
+            output_path: req.output_path.clone(),
+            tables_exported: Some(table_count),
+        });
+    }
+
     if req.format == TransferFormat::Sql {
         if let Some(parent) = Path::new(&req.output_path).parent() {
             if !parent.as_os_str().is_empty() {
@@ -1106,7 +1446,7 @@ async fn run_multi_table_export(
     let ext = match req.format {
         TransferFormat::Csv => "csv",
         TransferFormat::Json => "json",
-        TransferFormat::Sql => unreachable!(),
+        TransferFormat::Sql | TransferFormat::Xlsx => unreachable!(),
     };
 
     let mut cumulative_rows = 0usize;
@@ -1494,21 +1834,64 @@ pub fn build_batched_insert_statements(
     statements
 }
 
+fn xlsx_cell_to_value(cell: &XlsxData, col_def: Option<&ColumnDef>, null_mode: &str) -> Value {
+    match cell {
+        XlsxData::Empty => Value::Null,
+        XlsxData::Bool(b) => {
+            if let Some(col) = col_def {
+                let dt = col.data_type.to_uppercase();
+                if dt.contains("CHAR") || dt.contains("TEXT") || dt.contains("CLOB") {
+                    return Value::String(b.to_string());
+                }
+                if dt.contains("INT") {
+                    return Value::Number(if *b { 1 } else { 0 }.into());
+                }
+            }
+            Value::Bool(*b)
+        }
+        XlsxData::Int(i) => Value::Number((*i).into()),
+        XlsxData::Float(f) => {
+            if let Some(col) = col_def {
+                let dt = col.data_type.to_uppercase();
+                if (dt.contains("INT") || dt.ends_with("SERIAL")) && f.fract() == 0.0 {
+                    if *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
+                        return Value::Number((*f as i64).into());
+                    }
+                }
+            }
+            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
+                return Value::Number((*f as i64).into());
+            }
+            serde_json::Number::from_f64(*f)
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::String(f.to_string()))
+        }
+        XlsxData::DateTime(dt) => {
+            let formatted = dt
+                .as_datetime()
+                .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| dt.to_string());
+            convert_csv_cell(&formatted, col_def, null_mode)
+        }
+        XlsxData::DateTimeIso(s) | XlsxData::DurationIso(s) | XlsxData::String(s) => {
+            convert_csv_cell(s, col_def, null_mode)
+        }
+        XlsxData::Error(e) => Value::String(format!("#{e:?}")),
+    }
+}
+
+fn is_excel_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".xlsx")
+        || lower.ends_with(".xls")
+        || lower.ends_with(".xlsm")
+        || lower.ends_with(".xlsb")
+}
+
 pub async fn preview_csv_import(
     driver: &dyn SqlDatabaseDriver,
     req: &CsvPreviewRequest,
 ) -> Result<CsvPreviewResult> {
-    let file = File::open(&req.input_path)
-        .with_context(|| format!("读取 CSV 文件失败: {}", req.input_path))?;
-    let bytes_read = Arc::new(AtomicU64::new(0));
-    let reader = BufReader::with_capacity(IO_BUFFER_BYTES, CountingBomReader::new(file, bytes_read));
-    let mut rdr = csv::Reader::from_reader(reader);
-    let headers: Vec<String> = rdr
-        .headers()?
-        .iter()
-        .map(|s| s.trim_start_matches('\u{feff}').to_string())
-        .collect();
-
     let schema_cols = if let Some(tbl) = req.table_name.as_deref().filter(|s| !s.trim().is_empty()) {
         driver
             .get_table_schema(req.database.as_deref(), tbl)
@@ -1525,6 +1908,97 @@ pub async fn preview_csv_import(
         .map(|c| (c.name.to_lowercase(), c))
         .collect();
     let null_mode = req.csv_null_mode.as_deref().unwrap_or("backslash_n");
+
+    if is_excel_path(&req.input_path) {
+        let mut workbook = open_workbook_auto(&req.input_path)
+            .with_context(|| format!("读取 Excel 文件失败: {}", req.input_path))?;
+        let sheet_names: Vec<String> = workbook.sheet_names();
+        if sheet_names.is_empty() {
+            anyhow::bail!("Excel 工作簿中没有可用的工作表");
+        }
+        let selected_sheet = req
+            .sheet_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && sheet_names.iter().any(|n| n == s))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| sheet_names[0].clone());
+        let range = workbook
+            .worksheet_range(&selected_sheet)
+            .with_context(|| format!("读取工作表 \"{selected_sheet}\" 失败"))?;
+
+        let mut rows_iter = range.rows();
+        let Some(header_row) = rows_iter.next() else {
+            anyhow::bail!("工作表 \"{selected_sheet}\" 为空，缺少表头行");
+        };
+        let mut headers: Vec<String> = header_row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let s = cell.to_string().trim().to_string();
+                if s.is_empty() {
+                    format!("col_{}", i + 1)
+                } else {
+                    s
+                }
+            })
+            .collect();
+        while headers.last().map(|s| s.starts_with("col_")).unwrap_or(false)
+            && header_row
+                .get(headers.len() - 1)
+                .map(|c| matches!(c, XlsxData::Empty))
+                .unwrap_or(false)
+        {
+            headers.pop();
+        }
+        if headers.is_empty() {
+            anyhow::bail!("工作表 \"{selected_sheet}\" 首行表头为空");
+        }
+
+        let target_types: Vec<Option<String>> = headers
+            .iter()
+            .map(|h| col_map.get(&h.to_lowercase()).map(|c| c.data_type.clone()))
+            .collect();
+
+        let mut preview_rows: Vec<Vec<Value>> = Vec::new();
+        let mut total_rows = 0usize;
+        for row in rows_iter {
+            let all_empty = (0..headers.len())
+                .all(|i| row.get(i).map(|c| matches!(c, XlsxData::Empty)).unwrap_or(true));
+            if all_empty {
+                continue;
+            }
+            total_rows += 1;
+            if preview_rows.len() < 10 {
+                let mut row_vals = Vec::with_capacity(headers.len());
+                for (i, h) in headers.iter().enumerate() {
+                    let cell = row.get(i).unwrap_or(&XlsxData::Empty);
+                    let col_def = col_map.get(&h.to_lowercase());
+                    row_vals.push(xlsx_cell_to_value(cell, col_def, null_mode));
+                }
+                preview_rows.push(row_vals);
+            }
+        }
+
+        return Ok(CsvPreviewResult {
+            headers,
+            target_types,
+            rows: preview_rows,
+            total_rows,
+            sheet_names: Some(sheet_names),
+        });
+    }
+
+    let file = File::open(&req.input_path)
+        .with_context(|| format!("读取 CSV 文件失败: {}", req.input_path))?;
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let reader = BufReader::with_capacity(IO_BUFFER_BYTES, CountingBomReader::new(file, bytes_read));
+    let mut rdr = csv::Reader::from_reader(reader);
+    let headers: Vec<String> = rdr
+        .headers()?
+        .iter()
+        .map(|s| s.trim_start_matches('\u{feff}').to_string())
+        .collect();
 
     let target_types: Vec<Option<String>> = headers
         .iter()
@@ -1552,6 +2026,7 @@ pub async fn preview_csv_import(
         target_types,
         rows: preview_rows,
         total_rows,
+        sheet_names: None,
     })
 }
 
@@ -1849,6 +2324,183 @@ pub async fn run_import_with_progress(
                 ),
             })
         }
+        TransferFormat::Xlsx => {
+            let tbl = req
+                .table_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("导入 Excel 需要指定目标数据表")?;
+            drop(file);
+
+            let input_path = req.input_path.clone();
+            let sheet_pref = req.sheet_name.clone();
+            let (headers, raw_rows) = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<String>, Vec<Vec<XlsxData>>)> {
+                    let mut wb = open_workbook_auto(&input_path)
+                        .with_context(|| format!("读取 Excel 文件失败: {input_path}"))?;
+                    let sheets: Vec<String> = wb.sheet_names();
+                    if sheets.is_empty() {
+                        anyhow::bail!("Excel 工作簿中没有可用的工作表");
+                    }
+                    let target_sheet = sheet_pref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && sheets.iter().any(|n| n == s))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| sheets[0].clone());
+                    let range = wb
+                        .worksheet_range(&target_sheet)
+                        .with_context(|| format!("读取工作表 \"{target_sheet}\" 失败"))?;
+                    let mut iter = range.rows();
+                    let Some(header_row) = iter.next() else {
+                        anyhow::bail!("工作表 \"{target_sheet}\" 为空，缺少表头行");
+                    };
+                    let mut headers: Vec<String> = header_row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| {
+                            let s = cell.to_string().trim().to_string();
+                            if s.is_empty() {
+                                format!("col_{}", i + 1)
+                            } else {
+                                s
+                            }
+                        })
+                        .collect();
+                    while headers.last().map(|s| s.starts_with("col_")).unwrap_or(false)
+                        && header_row
+                            .get(headers.len() - 1)
+                            .map(|c| matches!(c, XlsxData::Empty))
+                            .unwrap_or(false)
+                    {
+                        headers.pop();
+                    }
+                    if headers.is_empty() || headers.iter().any(|h| h.is_empty()) {
+                        anyhow::bail!("Excel 表头不能为空，请检查首行列名");
+                    }
+                    let mut data_rows = Vec::new();
+                    for r in iter {
+                        let all_empty = (0..headers.len()).all(|i| {
+                            r.get(i)
+                                .map(|c| matches!(c, XlsxData::Empty))
+                                .unwrap_or(true)
+                        });
+                        if !all_empty {
+                            data_rows.push(r.to_vec());
+                        }
+                    }
+                    Ok((headers, data_rows))
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("解析 Excel 线程异常终止: {e}"))??;
+
+            let schema_cols = if create_table {
+                let auto_cols = build_auto_create_columns(driver_kind, &headers);
+                let create_sql = generate_create_table_sql(driver_kind, tbl, &auto_cols, &[]);
+                driver
+                    .apply_ddl(req.database.as_deref(), &create_sql)
+                    .await
+                    .with_context(|| format!("自动创建数据表 \"{tbl}\" 失败"))?;
+                Vec::new()
+            } else {
+                driver
+                    .get_table_schema(req.database.as_deref(), tbl)
+                    .await
+                    .ok()
+                    .map(|s| s.columns)
+                    .unwrap_or_default()
+            };
+
+            let col_map: HashMap<String, ColumnDef> = schema_cols
+                .into_iter()
+                .map(|c| (c.name.to_lowercase(), c))
+                .collect();
+            let null_mode = req.csv_null_mode.as_deref().unwrap_or("backslash_n");
+            let total_excel_rows = raw_rows.len();
+
+            let mut committed_rows = 0usize;
+            let mut first_segment = true;
+
+            for chunk in raw_rows.chunks(IMPORT_TX_ROWS) {
+                check_import_cancelled(&cancel, committed_rows)?;
+                let converted: Vec<Vec<Value>> = chunk
+                    .iter()
+                    .map(|r| {
+                        headers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, h)| {
+                                let cell = r.get(i).unwrap_or(&XlsxData::Empty);
+                                let col_def = col_map.get(&h.to_lowercase());
+                                xlsx_cell_to_value(cell, col_def, null_mode)
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let seg_len = converted.len();
+                let statements = build_batched_insert_statements(
+                    driver_kind,
+                    req.database.as_deref(),
+                    tbl,
+                    &headers,
+                    &converted,
+                    first_segment && replace_existing,
+                    IMPORT_BATCH_SIZE,
+                );
+                driver
+                    .execute_batch_in_tx(req.database.as_deref(), &statements)
+                    .await?;
+                committed_rows += seg_len;
+                first_segment = false;
+
+                emit_progress(
+                    progress_cb.as_ref(),
+                    &task_id,
+                    "import",
+                    "running",
+                    committed_rows,
+                    Some(total_excel_rows as u64),
+                    None,
+                    total_bytes,
+                    start.elapsed().as_millis() as u64,
+                    format!("正在写入 Excel 数据 · {committed_rows} / {total_excel_rows} 行"),
+                );
+            }
+
+            if first_segment && replace_existing {
+                let statements = build_batched_insert_statements(
+                    driver_kind,
+                    req.database.as_deref(),
+                    tbl,
+                    &headers,
+                    &[],
+                    true,
+                    IMPORT_BATCH_SIZE,
+                );
+                driver
+                    .execute_batch_in_tx(req.database.as_deref(), &statements)
+                    .await?;
+            }
+
+            let elapsed = start.elapsed().as_millis() as u64;
+            let suffix = if create_table {
+                "（已自动建表）"
+            } else if replace_existing {
+                "（已清空并重新写入）"
+            } else {
+                ""
+            };
+            Ok(ImportResult {
+                rows_imported: committed_rows,
+                execution_ms: elapsed,
+                message: format!(
+                    "Excel 导入完成 · 共写入 {committed_rows} 行{suffix}（耗时 {elapsed}ms）"
+                ),
+            })
+        }
         TransferFormat::Json => {
             let tbl = req
                 .table_name
@@ -2085,5 +2737,90 @@ pub fn encode_csv_cell(v: &Value, null_mode: &str) -> String {
                 s
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xlsx_export_and_import_roundtrip() {
+        let mut out_path = std::env::temp_dir();
+        out_path.push(format!("ferrodb_test_{}.xlsx", std::process::id()));
+        let path_str = out_path.to_string_lossy().to_string();
+
+        let cols = vec![
+            QueryColumnMeta {
+                name: "id".to_string(),
+                data_type: "INT".to_string(),
+                is_primary_key: true,
+            },
+            QueryColumnMeta {
+                name: "name".to_string(),
+                data_type: "VARCHAR".to_string(),
+                is_primary_key: false,
+            },
+            QueryColumnMeta {
+                name: "active".to_string(),
+                data_type: "BOOLEAN".to_string(),
+                is_primary_key: false,
+            },
+            QueryColumnMeta {
+                name: "note".to_string(),
+                data_type: "TEXT".to_string(),
+                is_primary_key: false,
+            },
+        ];
+        let rows = vec![
+            vec![
+                Value::from(1),
+                Value::from("Alice"),
+                Value::from(true),
+                Value::Null,
+            ],
+            vec![
+                Value::from(2),
+                Value::from("Bob"),
+                Value::from(false),
+                Value::from("ok"),
+            ],
+        ];
+
+        let res = write_exported_result(
+            DbDriver::Mysql,
+            Some("test_db"),
+            Some("users"),
+            &cols,
+            &rows,
+            TransferFormat::Xlsx,
+            &path_str,
+            None,
+            None,
+            None,
+        )
+        .expect("export xlsx");
+        assert_eq!(res.rows_exported, 2);
+
+        let mut wb = open_workbook_auto(&path_str).expect("open xlsx");
+        let sheets = wb.sheet_names();
+        assert_eq!(sheets, vec!["Sheet1".to_string()]);
+        let range = wb.worksheet_range("Sheet1").expect("read Sheet1");
+        let parsed: Vec<Vec<XlsxData>> = range.rows().map(|r| r.to_vec()).collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0][0].to_string(), "id");
+        assert_eq!(parsed[0][1].to_string(), "name");
+        assert_eq!(parsed[1][1].to_string(), "Alice");
+        assert_eq!(
+            xlsx_cell_to_value(&parsed[1][0], None, "auto"),
+            Value::from(1)
+        );
+        assert_eq!(
+            xlsx_cell_to_value(&parsed[1][2], None, "auto"),
+            Value::from(true)
+        );
+        assert_eq!(xlsx_cell_to_value(&parsed[1][3], None, "auto"), Value::Null);
+
+        let _ = fs::remove_file(&out_path);
     }
 }

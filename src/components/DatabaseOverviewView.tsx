@@ -8,6 +8,8 @@ import {
   Edit3,
   Eye,
   FileCode2,
+  GitCompareArrows,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -59,6 +61,8 @@ interface DatabaseOverviewViewProps {
   onNewQuery: (initialSql?: string) => void;
   onOpenImport: () => void;
   onOpenExport: (tableName: string) => void;
+  onOpenSchemaDiff?: (tableName?: string) => void;
+  onOpenErDiagram?: () => void;
 }
 
 const KIND_META: Record<
@@ -107,6 +111,8 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   onNewQuery,
   onOpenImport,
   onOpenExport,
+  onOpenSchemaDiff,
+  onOpenErDiagram,
 }) => {
   const [filter, setFilter] = useState('');
   const [kindFilter, setKindFilter] = useState<OverviewKindFilter>(initialKindFilter ?? 'all');
@@ -320,6 +326,23 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
             <TerminalSquare size={13} />
             <span>{isMongo ? '命令终端' : '新建查询'}</span>
           </button>
+          {!isMongo && onOpenErDiagram && (
+            <button type="button" onClick={onOpenErDiagram} className="btn-ferro">
+              <Network size={13} />
+              <span>ER 关系图</span>
+            </button>
+          )}
+          {!isMongo && onOpenSchemaDiff && (
+            <button
+              type="button"
+              onClick={() => onOpenSchemaDiff(selectedTable ?? undefined)}
+              className="btn-ferro"
+              title="跨库或跨表结构差异对比与同步 DDL 生成"
+            >
+              <GitCompareArrows size={13} />
+              <span>结构对比</span>
+            </button>
+          )}
           {!isMongo && (
             <button type="button" onClick={onOpenImport} className="btn-ferro">
               <Upload size={13} />

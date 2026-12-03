@@ -14,8 +14,10 @@ import {
   FileCode2,
   FolderMinus,
   FolderOpen,
+  GitCompareArrows,
   KeyRound,
   ListTree,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -40,6 +42,7 @@ import type {
 import { api, getSupportedObjectCategories } from '../api/tauri';
 import { copyTextToClipboard } from '../utils/clipboard';
 import type { SavedSqlScript } from '../utils/savedSqlScripts';
+import { loadSidebarExpandState, saveSidebarExpandState } from '../utils/workspaceState';
 import { DriverBadge } from './DriverBadge';
 
 interface SidebarIslandProps {
@@ -99,6 +102,8 @@ interface SidebarIslandProps {
   onNewSqlForConn: (conn: ConnectionConfig, database?: string, initialSql?: string) => void;
   onImportData: (conn: ConnectionConfig, database: string, tableName?: string) => void;
   onExportData: (conn: ConnectionConfig, database: string, tableName?: string) => void;
+  onOpenSchemaDiff?: (conn: ConnectionConfig, database?: string, tableName?: string) => void;
+  onOpenErDiagram?: (conn: ConnectionConfig, database: string) => void;
   onNotify?: (msg: string, isErr?: boolean) => void;
 }
 
@@ -175,13 +180,18 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   onNewSqlForConn,
   onImportData,
   onExportData,
+  onOpenSchemaDiff,
+  onOpenErDiagram,
   onNotify,
 }) => {
+  const initialExpand = useMemo(() => loadSidebarExpandState(), []);
   const [filter, setFilter] = useState('');
   const [expandedConns, setExpandedConns] = useState<Set<string>>(new Set());
-  const [expandedDbs, setExpandedDbs] = useState<Set<string>>(new Set());
+  const [expandedDbs, setExpandedDbs] = useState<Set<string>>(
+    () => new Set(initialExpand.expandedDbs),
+  );
   const [categoryFolderOverrides, setCategoryFolderOverrides] = useState<Record<string, boolean>>(
-    {},
+    () => initialExpand.categoryFolderOverrides,
   );
   const [expandedTables, setExpandedTables] = useState<Set<string>>(new Set());
   const [expandedMetaFolders, setExpandedMetaFolders] = useState<Set<string>>(new Set());
@@ -189,10 +199,30 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   const [loadingTableKeys, setLoadingTableKeys] = useState<Set<string>>(new Set());
   const [tableSchemaErrors, setTableSchemaErrors] = useState<Record<string, string>>({});
   const [selectedTreeTable, setSelectedTreeTable] = useState<string | null>(null);
-  const [scriptsExpanded, setScriptsExpanded] = useState(true);
+  const [scriptsExpanded, setScriptsExpanded] = useState<boolean>(initialExpand.scriptsExpanded);
   const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
   const [editingScriptName, setEditingScriptName] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+
+  useEffect(() => {
+    saveSidebarExpandState({
+      expandedDbs: Array.from(expandedDbs),
+      categoryFolderOverrides,
+      scriptsExpanded,
+    });
+  }, [expandedDbs, categoryFolderOverrides, scriptsExpanded]);
+
+  useEffect(() => {
+    for (const [connId, tree] of Object.entries(trees)) {
+      if (!connectedIds.has(connId)) continue;
+      for (const db of tree.databases) {
+        const dbKey = `${connId}:${db.name}`;
+        if (expandedDbs.has(dbKey) && db.tablesLoaded === false) {
+          void onLoadDatabaseTables(connId, db.name);
+        }
+      }
+    }
+  }, [trees, connectedIds, expandedDbs, onLoadDatabaseTables]);
 
   const prevConnectedRef = useRef<Set<string>>(new Set());
   const prevRefreshEpochRef = useRef<Record<string, number>>({});
@@ -546,14 +576,32 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           icon: <TerminalSquare size={13} />,
           onClick: () => onNewSqlForConn(t.conn, t.database),
         },
+        ...(onOpenErDiagram
+          ? [
+              {
+                label: '查看 ER 关系图',
+                icon: <Network size={13} />,
+                onClick: () => onOpenErDiagram(t.conn, t.database),
+              },
+            ]
+          : []),
+        ...(onOpenSchemaDiff
+          ? [
+              {
+                label: '结构对比 (Schema Diff)',
+                icon: <GitCompareArrows size={13} />,
+                onClick: () => onOpenSchemaDiff(t.conn, t.database),
+              },
+            ]
+          : []),
         {
-          label: '导入数据 (CSV / SQL)',
+          label: '导入数据 (CSV / Excel / SQL)',
           icon: <Upload size={13} />,
           dividerBefore: true,
           onClick: () => onImportData(t.conn, t.database),
         },
         {
-          label: '导出数据 (CSV / JSON / SQL)',
+          label: '导出数据 (CSV / Excel / JSON / SQL)',
           icon: <Download size={13} />,
           onClick: () => onExportData(t.conn, t.database),
         },
@@ -884,6 +932,8 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     onNewSqlForConn,
     onImportData,
     onExportData,
+    onOpenSchemaDiff,
+    onOpenErDiagram,
     onRefreshTree,
     onDisconnect,
     onEditConnection,

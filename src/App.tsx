@@ -16,6 +16,7 @@ import { ConnectionOverviewView } from './components/ConnectionOverviewView';
 import { CreateDatabaseModal } from './components/CreateDatabaseModal';
 import { DataGridView } from './components/DataGridView';
 import { DatabaseOverviewView } from './components/DatabaseOverviewView';
+import { ErDiagramView } from './components/ErDiagramView';
 import { ExecutionCapsule } from './components/ExecutionCapsule';
 import { ImportExportModal } from './components/ImportExportModal';
 import {
@@ -26,6 +27,7 @@ import {
 import { RedisBrowserView } from './components/RedisBrowserView';
 import { MongoBrowserView } from './components/MongoBrowserView';
 import { RenameTableModal } from './components/RenameTableModal';
+import { SchemaDiffView } from './components/SchemaDiffView';
 import { SidebarIsland } from './components/SidebarIsland';
 import { SqlWorkbenchView } from './components/SqlWorkbenchView';
 import { TableDesignerView } from './components/TableDesignerView';
@@ -1028,6 +1030,38 @@ export const App: React.FC = () => {
     [notify, openOrFocusTab, trees],
   );
 
+  const openSchemaDiffTab = useCallback(
+    (conn: ConnectionConfig, database?: string, tableName?: string) => {
+      setActiveConnId(conn.id);
+      const dbLabel = database || trees[conn.id]?.databases?.[0]?.name || '';
+      openOrFocusTab({
+        id: `diff:${conn.id}:${dbLabel}:${tableName ?? 'all'}`,
+        kind: 'schema-diff',
+        title: tableName ? `结构对比 · ${tableName}` : `结构对比 · ${dbLabel || conn.name}`,
+        connectionId: conn.id,
+        driver: conn.driver,
+        database: dbLabel || undefined,
+        tableName,
+      });
+    },
+    [openOrFocusTab, trees],
+  );
+
+  const openErDiagramTab = useCallback(
+    (conn: ConnectionConfig, database: string) => {
+      setActiveConnId(conn.id);
+      openOrFocusTab({
+        id: `er:${conn.id}:${database}`,
+        kind: 'er-diagram',
+        title: `ER 关系图 · ${database}`,
+        connectionId: conn.id,
+        driver: conn.driver,
+        database,
+      });
+    },
+    [openOrFocusTab],
+  );
+
   const handleOpenObjectDefinition = useCallback(
     async (
       conn: ConnectionConfig,
@@ -1280,6 +1314,41 @@ export const App: React.FC = () => {
         group: '工作台',
         action: () => openSqlTab(activeConn),
       },
+      ...(activeConn &&
+      activeConn.driver !== 'redis' &&
+      activeConn.driver !== 'mongodb'
+        ? [
+            {
+              id: 'open-schema-diff',
+              label: `结构对比 (Schema Diff) · ${activeConn.name}`,
+              group: '工作台',
+              action: () =>
+                openSchemaDiffTab(
+                  activeConn,
+                  activeTab?.connectionId === activeConn.id ? activeTab.database : undefined,
+                ),
+            },
+            ...(trees[activeConn.id]?.databases?.[0]?.name ||
+            (activeTab?.connectionId === activeConn.id && activeTab.database)
+              ? [
+                  {
+                    id: 'open-er-diagram',
+                    label: `查看 ER 关系图 · ${
+                      (activeTab?.connectionId === activeConn.id && activeTab.database) ||
+                      trees[activeConn.id]?.databases?.[0]?.name
+                    }`,
+                    group: '工作台',
+                    action: () => {
+                      const db =
+                        (activeTab?.connectionId === activeConn.id && activeTab.database) ||
+                        trees[activeConn.id]?.databases?.[0]?.name;
+                      if (db) openErDiagramTab(activeConn, db);
+                    },
+                  },
+                ]
+              : []),
+          ]
+        : []),
       {
         id: 'notif-history',
         label: '打开消息与报错记录',
@@ -1380,13 +1449,17 @@ export const App: React.FC = () => {
     return cmds;
   }, [
     activeConn,
+    activeTab?.connectionId,
+    activeTab?.database,
     connectAndOpen,
     connectedIds,
     connections,
     handleChangePolarity,
     handleOpenObjectDefinition,
     handleOpenSavedScript,
+    openErDiagramTab,
     openOrFocusTab,
+    openSchemaDiffTab,
     openSqlTab,
     savedScripts,
     trees,
@@ -1606,6 +1679,8 @@ export const App: React.FC = () => {
           onExportData={(conn, database, tableName) =>
             openTransferModal('export', conn, database, tableName)
           }
+          onOpenSchemaDiff={openSchemaDiffTab}
+          onOpenErDiagram={openErDiagramTab}
         />
 
         <div
@@ -1964,6 +2039,66 @@ export const App: React.FC = () => {
                           table: tableName,
                         })
                       }
+                      onOpenSchemaDiff={(tbl) =>
+                        openSchemaDiffTab(tabConn, tab.database, tbl)
+                      }
+                      onOpenErDiagram={() =>
+                        openErDiagramTab(tabConn, tab.database!)
+                      }
+                    />
+                  )}
+
+                  {tab.kind === 'schema-diff' && (
+                    <SchemaDiffView
+                      tabId={tab.id}
+                      connections={connections}
+                      connectedIds={connectedIds}
+                      trees={trees}
+                      initialSourceConnId={tab.connectionId}
+                      initialSourceDb={tab.database}
+                      initialSourceTable={tab.tableName}
+                      onConnectConn={(c) => connectAndOpen(c, false)}
+                      onLoadDatabaseTables={handleLoadDatabaseTables}
+                      onOpenSqlTab={openSqlTab}
+                      onRequestProdConfirm={handleRequestProdConfirm}
+                      onMetricsChange={updateTabMetrics}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {tab.kind === 'er-diagram' && tab.database && (
+                    <ErDiagramView
+                      tabId={tab.id}
+                      conn={tabConn}
+                      database={tab.database}
+                      dbNode={trees[tabConn.id]?.databases.find((d) => d.name === tab.database)}
+                      onEnsureTablesLoaded={() =>
+                        void handleLoadDatabaseTables(tabConn.id, tab.database!)
+                      }
+                      onOpenTableDesigner={(tableName) =>
+                        openOrFocusTab({
+                          id: `designer:${tabConn.id}:${tab.database}:${tableName}`,
+                          kind: 'designer',
+                          title: `结构 · ${tableName}`,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName,
+                        })
+                      }
+                      onOpenTableData={(tableName) =>
+                        openOrFocusTab({
+                          id: `data:${tabConn.id}:${tab.database}:${tableName}`,
+                          kind: 'data',
+                          title: tableName,
+                          connectionId: tabConn.id,
+                          driver: tabConn.driver,
+                          database: tab.database,
+                          tableName,
+                        })
+                      }
+                      onMetricsChange={updateTabMetrics}
+                      onNotify={notify}
                     />
                   )}
 

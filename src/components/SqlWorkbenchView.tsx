@@ -6,9 +6,10 @@ import {
   closeBracketsKeymap,
   completionKeymap,
 } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab, redo, selectAll, undo } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, selectAll, toggleComment, undo } from '@codemirror/commands';
 import { MSSQL, MySQL, PostgreSQL, SQLite, StandardSQL, sql } from '@codemirror/lang-sql';
 import { HighlightStyle, bracketMatching, syntaxHighlighting } from '@codemirror/language';
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
 import { EditorState, Compartment } from '@codemirror/state';
 import {
   EditorView,
@@ -21,17 +22,21 @@ import {
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import {
+  AlertTriangle,
   BookmarkPlus,
   Check,
+  CheckCircle2,
   CheckSquare,
   ClipboardPaste,
   Copy,
   Database,
   GitBranch,
   Maximize2,
+  MessageSquareCode,
   Play,
   Redo2,
   Scissors,
+  Search,
   Sparkles,
   Square,
   Trash2,
@@ -44,6 +49,7 @@ import { DriverBadge } from './DriverBadge';
 import { FerroSelect } from './FerroSelect';
 import { WhereFilterInput } from './WhereFilterInput';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { analyzeExplainResult } from '../utils/explainAnalyzer';
 import { filterResultRowsByWhere } from '../utils/resultWhereFilter';
 import { saveSqlScript, type SavedSqlScript } from '../utils/savedSqlScripts';
 import {
@@ -57,6 +63,7 @@ import {
 import { buildExplainSql, extractStatementAtCursor } from '../utils/sqlStatementAtCursor';
 import { useColumnResize } from '../utils/useColumnResize';
 import { useVirtualRows } from '../utils/useVirtualRows';
+import { loadEditorHeight, saveEditorHeight } from '../utils/workspaceState';
 import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
   createContextualSqlCompletionSource,
@@ -335,6 +342,66 @@ function makeEditorTheme(polarity: ThemePolarity) {
         fontSize: '12px',
         color: 'var(--text-secondary)',
       },
+      '.cm-selectionMatch': {
+        backgroundColor:
+          polarity === 'dark' ? 'rgba(56, 189, 248, 0.16)' : 'rgba(2, 132, 199, 0.14)',
+        borderRadius: '2px',
+      },
+      '.cm-searchMatch': {
+        backgroundColor:
+          polarity === 'dark' ? 'rgba(251, 191, 36, 0.28)' : 'rgba(245, 158, 11, 0.25)',
+        outline: '1px solid var(--warning)',
+        borderRadius: '2px',
+      },
+      '.cm-searchMatch.cm-searchMatch-selected': {
+        backgroundColor: 'var(--accent-soft)',
+        outline: '1px solid var(--accent)',
+      },
+      '.cm-panels': {
+        backgroundColor: 'var(--island-bg)',
+        color: 'var(--text-primary)',
+        borderBottom: '1px solid var(--border-color)',
+        fontFamily: 'var(--font-sans, inherit)',
+      },
+      '.cm-panel.cm-search': {
+        padding: '6px 10px',
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '6px',
+        fontSize: '12px',
+      },
+      '.cm-panel.cm-search input.cm-textfield': {
+        backgroundColor: 'var(--surface-bg)',
+        color: 'var(--text-primary)',
+        border: '1px solid var(--border-strong)',
+        borderRadius: '7px',
+        padding: '3px 8px',
+        fontSize: '12px',
+        fontFamily: 'var(--font-mono)',
+        outline: 'none',
+      },
+      '.cm-panel.cm-search button.cm-button': {
+        backgroundImage: 'none',
+        backgroundColor: 'var(--surface-hover)',
+        color: 'var(--text-primary)',
+        border: '1px solid var(--border-color)',
+        borderRadius: '7px',
+        padding: '3px 9px',
+        fontSize: '11.5px',
+        cursor: 'pointer',
+      },
+      '.cm-panel.cm-search label': {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        fontSize: '11.5px',
+        color: 'var(--text-secondary)',
+      },
+      '.cm-panel.cm-search button[name="close"]': {
+        color: 'var(--text-muted)',
+        cursor: 'pointer',
+      },
     },
     { dark: polarity === 'dark' },
   );
@@ -367,8 +434,9 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [activeStmtIdx, setActiveStmtIdx] = useState(0);
+  const [lastRunWasExplain, setLastRunWasExplain] = useState(false);
   const [messages, setMessages] = useState<string[]>([
-    'SQL 工作台就绪 — 支持方言高亮、表名/字段自动补全与执行历史记录。',
+    'SQL 工作台就绪 — 支持方言高亮、表名/字段自动补全、Ctrl+F 查找替换、Ctrl+/ 快捷注释与执行历史。',
   ]);
   const [historyList, setHistoryList] = useState<QueryHistoryEntry[]>([]);
   const [saveScriptOpen, setSaveScriptOpen] = useState(false);
@@ -399,7 +467,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     dataType?: string;
     value: CellValue;
   } | null>(null);
-  const [editorHeight, setEditorHeight] = useState(220);
+  const [editorHeight, setEditorHeight] = useState(() => loadEditorHeight(220));
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const schemaDetailsRef = useRef<Record<string, TableColumnInfo[]>>({});
   const loadedSchemasRef = useRef<Record<string, TableColumnInfo[]>>({});
@@ -644,6 +712,8 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         return;
       }
 
+      const isExplainRun =
+        mode === 'explain' || /^\s*explain\b/i.test(queryToRun.trim());
       if (mode === 'explain') {
         queryToRun = buildExplainSql(conn.driver, queryToRun);
       }
@@ -675,6 +745,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         }
 
         setResult(res);
+        setLastRunWasExplain(isExplainRun);
         setActiveStmtIdx(Math.max(0, defaultIdx));
         setResultWhereInput('');
         setAppliedResultWhere('');
@@ -789,12 +860,17 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         },
       },
       {
+        key: 'Mod-/',
+        run: toggleComment,
+      },
+      {
         key: 'Mod-s',
         run: () => {
           saveTriggerRef.current();
           return true;
         },
       },
+      ...searchKeymap,
       ...closeBracketsKeymap,
       ...completionKeymap,
       ...defaultKeymap,
@@ -816,6 +892,8 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         history(),
         bracketMatching(),
         closeBrackets(),
+        search({ top: true }),
+        highlightSelectionMatches(),
         tooltips({
           position: 'fixed',
           parent: tooltipParent,
@@ -917,6 +995,11 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     overscan: 12,
     enabledThreshold: 60,
   });
+
+  const explainAnalysis = useMemo(
+    () => analyzeExplainResult(conn.driver, activeCols, activeRows, lastRunWasExplain),
+    [conn.driver, activeCols, activeRows, lastRunWasExplain],
+  );
 
   const resultColKeys = useMemo(
     () => activeCols.map((c, idx) => `${c.name}__${idx}`),
@@ -1254,13 +1337,16 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     const startH = editorHeight;
     const containerHeight = splitContainerRef.current?.clientHeight ?? 680;
     const maxEditorHeight = Math.max(140, containerHeight - 170);
+    let latestH = startH;
 
     const handleMouseMove = (ev: MouseEvent) => {
       const next = Math.max(96, Math.min(maxEditorHeight, startH + (ev.clientY - startY)));
+      latestH = next;
       setEditorHeight(next);
     };
 
     const handleMouseUp = () => {
+      saveEditorHeight(latestH);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
       document.body.style.cursor = '';
@@ -1475,7 +1561,10 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         aria-orientation="horizontal"
         title="上下拖拽调整 SQL 编辑器与结果区高度（双击重置）"
         onMouseDown={startSplitResize}
-        onDoubleClick={() => setEditorHeight(220)}
+        onDoubleClick={() => {
+          setEditorHeight(220);
+          saveEditorHeight(220);
+        }}
         className="h-2 shrink-0 border-y flex items-center justify-center cursor-row-resize select-none group transition-colors"
         style={{
           borderColor: 'var(--border-color)',
@@ -1616,6 +1705,68 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                 ) : null}
               </div>
 
+              {explainAnalysis && (
+                <div
+                  className="px-4 py-2 border-b flex flex-wrap items-center gap-2 text-xs shrink-0"
+                  style={{
+                    borderColor: 'var(--border-color)',
+                    background:
+                      explainAnalysis.overall === 'danger'
+                        ? 'var(--danger-soft)'
+                        : explainAnalysis.overall === 'warning'
+                          ? 'var(--warning-soft)'
+                          : 'var(--success-soft)',
+                  }}
+                >
+                  <span
+                    className="inline-flex items-center gap-1.5 font-semibold shrink-0"
+                    style={{
+                      color:
+                        explainAnalysis.overall === 'danger'
+                          ? 'var(--danger)'
+                          : explainAnalysis.overall === 'warning'
+                            ? 'var(--warning)'
+                            : 'var(--success)',
+                    }}
+                  >
+                    {explainAnalysis.overall === 'good' ? (
+                      <CheckCircle2 size={14} />
+                    ) : (
+                      <AlertTriangle size={14} />
+                    )}
+                    <span>执行计划诊断：{explainAnalysis.summaryText}</span>
+                  </span>
+                  {explainAnalysis.totalEstimatedRows !== null && (
+                    <span
+                      className="px-2 py-0.5 rounded-full font-mono text-[11px] border shrink-0"
+                      style={{
+                        borderColor: 'var(--border-color)',
+                        background: 'var(--island-bg)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      预估扫描行数: {explainAnalysis.totalEstimatedRows.toLocaleString()}
+                    </span>
+                  )}
+                  {explainAnalysis.findings.slice(0, 4).map((f, i) => (
+                    <span
+                      key={i}
+                      title={f.detail}
+                      className="px-2 py-0.5 rounded-md font-mono text-[11px] truncate max-w-[260px] border"
+                      style={{
+                        borderColor:
+                          f.severity === 'danger' ? 'var(--danger)' : 'var(--warning)',
+                        background: 'var(--island-bg)',
+                        color:
+                          f.severity === 'danger' ? 'var(--danger)' : 'var(--warning)',
+                      }}
+                    >
+                      {f.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <div ref={resultScrollRef} className="flex-1 overflow-auto nice-scroll">
                 <table
                   ref={resultTableRef}
@@ -1677,18 +1828,42 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                       .map(({ row: r, origIdx }, virtOffset) => {
                         const viewIdx = resultVirtStart + virtOffset;
                         const isSelected = selectedResultRows.has(origIdx);
+                        const sev = explainAnalysis?.rowSeverities[origIdx];
+                        const rowBg = isSelected
+                          ? 'var(--accent-soft)'
+                          : sev === 'danger'
+                            ? 'var(--danger-soft)'
+                            : sev === 'warning'
+                              ? 'var(--warning-soft)'
+                              : undefined;
                         return (
                           <tr
                             key={origIdx}
                             onClick={(e) => handleRowClick(viewIdx, origIdx, e)}
-                            style={isSelected ? { background: 'var(--accent-soft)' } : undefined}
+                            style={rowBg ? { background: rowBg } : undefined}
                           >
                             <td
                               className="mono-num text-center select-none cursor-pointer"
                               style={{
-                                color: isSelected ? 'var(--accent)' : 'var(--text-muted)',
-                                background: isSelected ? 'var(--accent-soft)' : 'var(--island-bg)',
-                                fontWeight: isSelected ? 600 : undefined,
+                                color: isSelected
+                                  ? 'var(--accent)'
+                                  : sev === 'danger'
+                                    ? 'var(--danger)'
+                                    : sev === 'warning'
+                                      ? 'var(--warning)'
+                                      : sev === 'good'
+                                        ? 'var(--success)'
+                                        : 'var(--text-muted)',
+                                background: rowBg ?? 'var(--island-bg)',
+                                fontWeight: isSelected || sev === 'danger' ? 600 : undefined,
+                                boxShadow:
+                                  sev === 'danger'
+                                    ? 'inset 3px 0 0 var(--danger)'
+                                    : sev === 'warning'
+                                      ? 'inset 3px 0 0 var(--warning)'
+                                      : sev === 'good'
+                                        ? 'inset 3px 0 0 var(--success)'
+                                        : undefined,
                               }}
                               onContextMenu={(e) =>
                                 handleRowContextMenu(viewIdx, origIdx, 0, r[0] ?? null, e)
@@ -1704,7 +1879,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                                   className={`cursor-pointer select-none ${typeof cell === 'number' ? 'mono-num' : ''}`}
                                   style={{
                                     color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)',
-                                    background: isSelected ? 'var(--accent-soft)' : undefined,
+                                    background: rowBg,
                                   }}
                                   title="单击选行 · Ctrl/Shift 多选 · 右键菜单 · 双击看详情"
                                   onContextMenu={(e) => handleRowContextMenu(viewIdx, origIdx, cIdx, cell, e)}
@@ -2016,6 +2191,45 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                 <Sparkles size={12} style={{ color: 'var(--text-secondary)' }} />
                 <span>{editorCtxMenu.hasSelection ? '格式化选中 SQL' : '格式化 SQL'}</span>
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                const view = viewRef.current;
+                if (view) {
+                  view.focus();
+                  openSearchPanel(view);
+                }
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Search size={12} style={{ color: 'var(--accent)' }} />
+                <span>查找 / 替换</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+F</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!editorCtxMenu.hasDoc}
+              onClick={() => {
+                setEditorCtxMenu(null);
+                const view = viewRef.current;
+                if (view) {
+                  toggleComment(view);
+                  view.focus();
+                }
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-4 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="flex items-center gap-2">
+                <MessageSquareCode size={12} style={{ color: 'var(--text-secondary)' }} />
+                <span>注释 / 取消注释</span>
+              </span>
+              <span className="text-[11px] font-mono opacity-60">Ctrl+/</span>
             </button>
 
             <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />

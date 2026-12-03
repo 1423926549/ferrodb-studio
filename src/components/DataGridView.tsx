@@ -21,6 +21,7 @@ import {
   Undo2,
   Wrench,
   X,
+  Filter,
 } from 'lucide-react';
 import { api, formatSqlLiteralFrontend } from '../api/tauri';
 import { CellDetailModal } from './CellDetailModal';
@@ -35,6 +36,7 @@ import {
 } from '../utils/sqlFormatter';
 import { useColumnResize } from '../utils/useColumnResize';
 import { useVirtualRows } from '../utils/useVirtualRows';
+import { loadDataGridState, saveDataGridState } from '../utils/workspaceState';
 import type { WhereColumnMeta } from '../utils/whereCompletion';
 import {
   clearWhereHistory,
@@ -127,13 +129,25 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 }) => {
   const tableKey = `${conn.id}:${database ?? ''}:${tableName}`;
 
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(100);
-  const [pageJumpInput, setPageJumpInput] = useState('1');
-  const [sortCol, setSortCol] = useState<string | null>(null);
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [whereInput, setWhereInput] = useState('');
-  const [appliedWhere, setAppliedWhere] = useState('');
+  const [page, setPage] = useState(() => {
+    const s = loadDataGridState(tableKey);
+    return typeof s?.page === 'number' && s.page >= 1 ? s.page : 1;
+  });
+  const [pageSize, setPageSize] = useState(() => {
+    const s = loadDataGridState(tableKey);
+    return typeof s?.pageSize === 'number' && [50, 100, 200, 500].includes(s.pageSize)
+      ? s.pageSize
+      : 100;
+  });
+  const [pageJumpInput, setPageJumpInput] = useState(() => String(page));
+  const [sortCol, setSortCol] = useState<string | null>(() => loadDataGridState(tableKey)?.sortCol ?? null);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(() =>
+    loadDataGridState(tableKey)?.sortDir === 'desc' ? 'desc' : 'asc',
+  );
+  const [whereInput, setWhereInput] = useState(() => loadDataGridState(tableKey)?.whereClause ?? '');
+  const [appliedWhere, setAppliedWhere] = useState(
+    () => loadDataGridState(tableKey)?.whereClause ?? '',
+  );
   const [whereHistory, setWhereHistory] = useState<string[]>(() => getWhereHistory(tableKey));
 
   const [loading, setLoading] = useState(false);
@@ -146,7 +160,10 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<EditingCell | null>(null);
 
-  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
+  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => {
+    const saved = loadDataGridState(tableKey)?.hiddenCols;
+    return new Set(Array.isArray(saved) ? saved : []);
+  });
   const [colPickerOpen, setColPickerOpen] = useState(false);
   const [colPickerCoords, setColPickerCoords] = useState<{ top: number; left: number } | null>(
     null,
@@ -183,10 +200,26 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const loadTokenRef = useRef(0);
   const undoStackRef = useRef<UndoSnapshot[]>([]);
   const [undoDepth, setUndoDepth] = useState(0);
+  const prevTableKeyRef = useRef(tableKey);
 
   useEffect(() => {
     setWhereHistory(getWhereHistory(tableKey));
-    setHiddenCols(new Set());
+    if (prevTableKeyRef.current !== tableKey) {
+      prevTableKeyRef.current = tableKey;
+      const saved = loadDataGridState(tableKey);
+      setPage(typeof saved?.page === 'number' && saved.page >= 1 ? saved.page : 1);
+      setPageSize(
+        typeof saved?.pageSize === 'number' && [50, 100, 200, 500].includes(saved.pageSize)
+          ? saved.pageSize
+          : 100,
+      );
+      setSortCol(saved?.sortCol ?? null);
+      setSortDir(saved?.sortDir === 'desc' ? 'desc' : 'asc');
+      const w = saved?.whereClause ?? '';
+      setWhereInput(w);
+      setAppliedWhere(w);
+      setHiddenCols(new Set(Array.isArray(saved?.hiddenCols) ? saved.hiddenCols : []));
+    }
     setColPickerOpen(false);
     setColSearch('');
     setHighlightedCol(null);
@@ -194,6 +227,17 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     setRowCtxMenu(null);
     lastSelectedRowPosRef.current = null;
   }, [tableKey]);
+
+  useEffect(() => {
+    saveDataGridState(tableKey, {
+      page,
+      pageSize,
+      whereClause: appliedWhere,
+      sortCol,
+      sortDir,
+      hiddenCols: Array.from(hiddenCols),
+    });
+  }, [tableKey, page, pageSize, appliedWhere, sortCol, sortDir, hiddenCols]);
 
   const loadSchema = useCallback(async () => {
     try {
@@ -2026,6 +2070,72 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               <Maximize2 size={12} style={{ color: 'var(--text-secondary)' }} />
               <span>查看 / 编辑单元格详情</span>
             </button>
+
+            {rowCtxMenu.colName !== '#' && (
+              <>
+                <div className="my-1 border-t" style={{ borderColor: 'var(--border-color)' }} />
+                {(() => {
+                  const rawCol = rowCtxMenu.colName;
+                  const colRef = /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawCol)
+                    ? rawCol
+                    : conn.driver === 'mysql'
+                      ? `\`${rawCol.replace(/`/g, '``')}\``
+                      : `"${rawCol.replace(/"/g, '""')}"`;
+                  const isNullCell = rowCtxMenu.cell === null || rowCtxMenu.cell === undefined;
+                  const lit = isNullCell ? '' : formatSqlLiteralFrontend(conn.driver, rowCtxMenu.cell);
+                  const eqExpr = isNullCell ? `${colRef} IS NULL` : `${colRef} = ${lit}`;
+                  const neqExpr = isNullCell ? `${colRef} IS NOT NULL` : `${colRef} <> ${lit}`;
+                  const applyQuick = (expr: string, combine: 'replace' | 'and') => {
+                    const existing = appliedWhere.trim();
+                    const nextWhere =
+                      combine === 'and' && existing ? `(${existing}) AND ${expr}` : expr;
+                    setRowCtxMenu(null);
+                    setWhereInput(nextWhere);
+                    applyFilter(nextWhere);
+                  };
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => applyQuick(eqExpr, 'replace')}
+                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                      >
+                        <Filter size={12} style={{ color: 'var(--accent)' }} />
+                        <span>{isNullCell ? '筛选为 NULL' : '筛选等于此值'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyQuick(neqExpr, 'replace')}
+                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                      >
+                        <Filter size={12} style={{ color: 'var(--text-secondary)' }} />
+                        <span>{isNullCell ? '筛选非 NULL' : '排除此值'}</span>
+                      </button>
+                      {appliedWhere.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => applyQuick(eqExpr, 'and')}
+                          className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                        >
+                          <Filter size={12} style={{ color: 'var(--success)' }} />
+                          <span>{isNullCell ? '追加 AND 为 NULL' : '追加 AND 等于此值'}</span>
+                        </button>
+                      )}
+                      {!isNullCell && (
+                        <button
+                          type="button"
+                          onClick={() => applyQuick(`${colRef} IS NULL`, 'replace')}
+                          className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                        >
+                          <Filter size={12} style={{ color: 'var(--text-muted)' }} />
+                          <span>筛选此列为 NULL</span>
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+              </>
+            )}
 
             <button
               type="button"

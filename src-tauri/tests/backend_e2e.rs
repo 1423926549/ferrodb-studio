@@ -89,6 +89,7 @@ fn generates_postgres_create_table_ddl() {
             length: None,
             nullable: false,
             is_primary_key: true,
+            auto_increment: false,
             default_value: None,
             comment: None,
         },
@@ -98,6 +99,7 @@ fn generates_postgres_create_table_ddl() {
             length: Some("128".into()),
             nullable: false,
             is_primary_key: false,
+            auto_increment: false,
             default_value: None,
             comment: None,
         },
@@ -116,6 +118,7 @@ fn generates_column_comment_ddl_for_mssql_postgres_and_mysql() {
         length: None,
         nullable: false,
         is_primary_key: true,
+        auto_increment: false,
         default_value: None,
         comment: Some("主键ID".into()),
     };
@@ -412,6 +415,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             length: None,
             nullable: false,
             is_primary_key: true,
+            auto_increment: false,
             default_value: None,
             comment: None,
         },
@@ -421,6 +425,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             length: None,
             nullable: false,
             is_primary_key: false,
+            auto_increment: false,
             default_value: None,
             comment: None,
         },
@@ -441,6 +446,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
                 length: None,
                 nullable: true,
                 is_primary_key: false,
+                auto_increment: false,
                 default_value: Some("0".into()),
                 comment: None,
             },
@@ -490,6 +496,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             csv_delimiter: None,
             import_mode: None,
             create_table: None,
+            sheet_name: None,
             task_id: None,
         },
     )
@@ -620,6 +627,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             table_name: Some("custom_tags".into()),
             input_path: text_csv_path.to_string_lossy().to_string(),
             csv_null_mode: None,
+            sheet_name: None,
         },
     )
     .await
@@ -641,6 +649,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             csv_delimiter: None,
             import_mode: None,
             create_table: None,
+            sheet_name: None,
             task_id: None,
         },
     )
@@ -770,6 +779,7 @@ async fn sqlite_end_to_end_crud_ddl_and_transfer() {
             csv_delimiter: None,
             import_mode: None,
             create_table: None,
+            sheet_name: None,
             task_id: None,
         },
     )
@@ -940,6 +950,7 @@ async fn csv_bom_delimiter_autocreate_replace_and_batch_import() {
             csv_delimiter: Some("semicolon".into()),
             import_mode: None,
             create_table: Some(true),
+            sheet_name: None,
             task_id: None,
         },
     )
@@ -980,6 +991,7 @@ async fn csv_bom_delimiter_autocreate_replace_and_batch_import() {
             csv_delimiter: Some("comma".into()),
             import_mode: Some("replace".into()),
             create_table: Some(false),
+            sheet_name: None,
             task_id: None,
         },
     )
@@ -1051,6 +1063,7 @@ async fn streaming_export_import_progress_and_cancel() {
             csv_delimiter: None,
             import_mode: None,
             create_table: Some(true),
+            sheet_name: None,
             task_id: Some("task-imp-1".into()),
         },
         None,
@@ -1130,6 +1143,7 @@ async fn streaming_export_import_progress_and_cancel() {
             csv_delimiter: None,
             import_mode: Some("append".into()),
             create_table: Some(false),
+            sheet_name: None,
             task_id: Some("task-imp-cancel".into()),
         },
         Some(Arc::clone(&cancel_flag)),
@@ -1400,6 +1414,7 @@ fn generates_oracle_ddl_and_schema_qualified_quoting() {
         length: Some("10".into()),
         nullable: false,
         is_primary_key: true,
+        auto_increment: false,
         default_value: None,
         comment: Some("主键".into()),
     };
@@ -1409,6 +1424,7 @@ fn generates_oracle_ddl_and_schema_qualified_quoting() {
         length: Some("64".into()),
         nullable: false,
         is_primary_key: false,
+        auto_increment: false,
         default_value: None,
         comment: None,
     };
@@ -1432,6 +1448,7 @@ fn generates_oracle_ddl_and_schema_qualified_quoting() {
         length: Some("120".into()),
         nullable: true,
         is_primary_key: false,
+        auto_increment: false,
         default_value: None,
         comment: Some("邮箱".into()),
     };

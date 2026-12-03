@@ -1,7 +1,7 @@
 export type DbDriver = 'sqlite' | 'mysql' | 'postgres' | 'redis' | 'mssql' | 'oracle' | 'mongodb';
 export type EnvKind = 'dev' | 'staging' | 'prod';
 export type ThemePolarity = 'dark' | 'light';
-export type TransferFormat = 'csv' | 'json' | 'sql';
+export type TransferFormat = 'csv' | 'json' | 'sql' | 'xlsx';
 export type CsvNullMode = 'auto' | 'backslash_n' | 'none' | 'empty' | 'literal_null' | 'both';
 export type CsvExportNullMode = 'backslash_n' | 'empty' | 'literal_null';
 export type CsvDelimiter = 'comma' | 'tab' | 'semicolon';
@@ -255,6 +255,7 @@ export interface CsvPreviewResult {
   targetTypes: (string | null)[];
   rows: CellValue[][];
   totalRows: number;
+  sheetNames?: string[];
 }
 
 export interface TransferProgressEvent {
@@ -278,7 +279,9 @@ export type WorkspaceTabKind =
   | 'redis'
   | 'mongo'
   | 'conn-overview'
-  | 'db-overview';
+  | 'db-overview'
+  | 'schema-diff'
+  | 'er-diagram';
 
 export interface WorkspaceTab {
   id: string;
@@ -294,6 +297,11 @@ export interface WorkspaceTab {
   scriptName?: string;
   isDirty?: boolean;
   overviewKindFilter?: OverviewKindFilter;
+  diffTarget?: {
+    connectionId: string;
+    database?: string;
+    tableName?: string;
+  };
 }
 
 export interface CapsuleMetrics {
