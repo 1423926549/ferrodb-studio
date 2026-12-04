@@ -7,6 +7,7 @@ interface ConnectionOverviewViewProps {
   tabId: string;
   conn: ConnectionConfig;
   tree?: ObjectTree;
+  isRefreshing?: boolean;
   onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
   onOpenDatabase: (database: string) => void;
   onNewDatabase: () => void;
@@ -19,6 +20,7 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
   tabId,
   conn,
   tree,
+  isRefreshing = false,
   onMetricsChange,
   onOpenDatabase,
   onNewDatabase,
@@ -34,6 +36,17 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
     if (!q) return databases;
     return databases.filter((db) => db.name.toLowerCase().includes(q));
   }, [databases, filter]);
+
+  useEffect(() => {
+    const onRefreshActive = (e: Event) => {
+      const detail = (e as CustomEvent<{ tabId?: string }>).detail;
+      if (detail?.tabId === tabId) {
+        onRefreshTree();
+      }
+    };
+    window.addEventListener('ferro:refresh-active-tab', onRefreshActive);
+    return () => window.removeEventListener('ferro:refresh-active-tab', onRefreshActive);
+  }, [tabId, onRefreshTree]);
 
   useEffect(() => {
     onMetricsChange(tabId, {
@@ -96,9 +109,14 @@ export const ConnectionOverviewView: React.FC<ConnectionOverviewViewProps> = ({
             </button>
           )}
 
-          <button type="button" onClick={onRefreshTree} className="btn-ferro">
-            <RefreshCw size={13} />
-            <span>刷新</span>
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={onRefreshTree}
+            className="btn-ferro disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            <RefreshCw size={13} className={isRefreshing ? 'animate-spin' : ''} />
+            <span>{isRefreshing ? '刷新中...' : '刷新'}</span>
           </button>
         </div>
       </div>

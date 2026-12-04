@@ -808,6 +808,11 @@ impl SqlDatabaseDriver for OracleDriver {
             execution_ms: ms,
             message: format!("Oracle 查询完成，共 {total} 条记录（耗时 {ms}ms）"),
             statement_results: Vec::new(),
+            has_more: false,
+            truncated: false,
+            page: None,
+            page_size: None,
+            paginated: false,
         })
     }
 
@@ -951,10 +956,16 @@ impl SqlDatabaseDriver for OracleDriver {
                 execution_ms: 0,
                 message: "未检测到可执行 SQL 语句".to_string(),
                 statement_results: Vec::new(),
+                has_more: false,
+                truncated: false,
+                page: None,
+                page_size: None,
+                paginated: false,
             });
         }
 
         let cancel_in_exec = cancel.clone();
+        let max_rows = cancel.as_ref().and_then(|c| c.max_rows);
         let exec_fut = async {
             let conn = self.conn.lock().await;
             let empty_pks = HashSet::new();
@@ -984,12 +995,36 @@ impl SqlDatabaseDriver for OracleDriver {
                     let mut rows = decode_oracle_rows(&conn, &res).await;
                     let mut cursor_id = res.cursor_id;
                     let mut has_more = res.has_more_rows;
-                    while has_more && cursor_id != 0 && rows.len() < 10_000 {
-                        let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
-                        rows.extend(decode_oracle_rows(&conn, &more).await);
-                        cursor_id = more.cursor_id;
-                        has_more = more.has_more_rows;
+                    let mut truncated = false;
+
+                    if let Some(cap) = max_rows {
+                        if rows.len() > cap {
+                            rows.truncate(cap);
+                            truncated = true;
+                        }
+                        while !truncated && has_more && cursor_id != 0 && rows.len() < cap {
+                            let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
+                            rows.extend(decode_oracle_rows(&conn, &more).await);
+                            cursor_id = more.cursor_id;
+                            has_more = more.has_more_rows;
+                            if rows.len() > cap {
+                                rows.truncate(cap);
+                                truncated = true;
+                                break;
+                            }
+                        }
+                        if rows.len() == cap && has_more {
+                            truncated = true;
+                        }
+                    } else {
+                        while has_more && cursor_id != 0 {
+                            let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
+                            rows.extend(decode_oracle_rows(&conn, &more).await);
+                            cursor_id = more.cursor_id;
+                            has_more = more.has_more_rows;
+                        }
                     }
+
                     let ms = stmt_start.elapsed().as_millis() as u64;
                     let row_cnt = rows.len();
                     results.push(StatementResult {
@@ -1001,8 +1036,14 @@ impl SqlDatabaseDriver for OracleDriver {
                         execution_ms: ms,
                         message: format!(
                             "返回 {row_cnt} 行{}（{ms}ms）",
-                            if has_more { "（已截取前 10,000 行）" } else { "" }
+                            if truncated {
+                                format!("（已截断，仅显示前 {row_cnt} 行）")
+                            } else {
+                                String::new()
+                            }
                         ),
+                        has_more: truncated,
+                        truncated,
                     });
                 } else {
                     match conn.execute(clean, &[]).await {
@@ -1018,6 +1059,8 @@ impl SqlDatabaseDriver for OracleDriver {
                                 affected_rows: res.rows_affected,
                                 execution_ms: ms,
                                 message: format!("受影响 {} 行（{ms}ms）", res.rows_affected),
+                                has_more: false,
+                                truncated: false,
                             });
                         }
                         Err(err) => {
@@ -1035,11 +1078,16 @@ impl SqlDatabaseDriver for OracleDriver {
             }
 
             let ms = start.elapsed().as_millis() as u64;
-            let primary = results.last().cloned();
-            let (columns, rows) = if let Some(p) = primary {
-                (p.columns, p.rows)
+            let primary = results
+                .iter()
+                .rev()
+                .find(|s| !s.columns.is_empty())
+                .or_else(|| results.last())
+                .cloned();
+            let (columns, rows, has_more, truncated) = if let Some(p) = primary {
+                (p.columns, p.rows, p.has_more, p.truncated)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), false, false)
             };
 
             Ok(QueryResult {
@@ -1053,6 +1101,11 @@ impl SqlDatabaseDriver for OracleDriver {
                     results.len()
                 ),
                 statement_results: results,
+                has_more,
+                truncated,
+                page: None,
+                page_size: None,
+                paginated: false,
             })
         };
 

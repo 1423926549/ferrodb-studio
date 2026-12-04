@@ -8,7 +8,10 @@ use crate::drivers::oracle::OracleDriver;
 use crate::drivers::postgres::PostgresDriver;
 use crate::drivers::redis_driver::RedisDriver;
 use crate::drivers::sqlite::SqliteDriver;
-use crate::drivers::{QueryCancelContext, SqlDatabaseDriver};
+use crate::drivers::{
+    has_explicit_top_level_row_limit, split_sql_statements, try_wrap_paginated_select,
+    QueryCancelContext, SqlDatabaseDriver,
+};
 use crate::models::{
     ApplyDdlRequest, BatchMutationRequest, CancelQueryResult, ConnectionConfig, ConnectionInput,
     CsvPreviewRequest, CsvPreviewResult, DbDriver, DdlPreviewRequest, ExecuteSqlRequest,
@@ -493,7 +496,30 @@ pub async fn execute_sql(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let cancel_ctx = QueryCancelContext::new();
+    let requested_page = req.page.unwrap_or(1).max(1);
+    let requested_page_size = req.page_size.filter(|&ps| ps > 0);
+    let (effective_sql, is_paginated_query, max_rows_cap) = match requested_page_size {
+        Some(ps) => {
+            if let Some(paginated_sql) =
+                try_wrap_paginated_select(conn_meta.1, &req.sql, requested_page, ps)
+            {
+                (paginated_sql, true, Some((ps as usize) + 1))
+            } else {
+                let stmts = split_sql_statements(&req.sql);
+                let has_explicit_limit = stmts.len() == 1
+                    && has_explicit_top_level_row_limit(conn_meta.1, &stmts[0]);
+                let cap = if has_explicit_limit {
+                    (ps as usize).max(50_000)
+                } else {
+                    ps as usize
+                };
+                (req.sql.clone(), false, Some(cap))
+            }
+        }
+        None => (req.sql.clone(), false, None),
+    };
+
+    let cancel_ctx = QueryCancelContext::new().with_max_rows(max_rows_cap);
     let db_cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut aq = state.active_queries.write().await;
@@ -512,7 +538,7 @@ pub async fn execute_sql(
     let res = tokio::select! {
         biased;
         _ = cancel_wait.wait_cancelled() => Err(anyhow::anyhow!("查询已取消")),
-        out = drv.execute_sql_cancellable(req.database.as_deref(), &req.sql, Some(cancel_ctx.clone())) => out,
+        out = drv.execute_sql_cancellable(req.database.as_deref(), &effective_sql, Some(cancel_ctx.clone())) => out,
     };
 
     {
@@ -529,7 +555,42 @@ pub async fn execute_sql(
             Err("已停止等待查询结果（当前连接引擎未确认服务端终止）".to_string())
         }
     } else {
-        res.map_err(|e| format!("{e:#}"))
+        res.map(|mut qr| {
+            if is_paginated_query {
+                if let Some(ps) = requested_page_size {
+                    let has_more = qr.rows.len() > ps as usize || qr.truncated;
+                    if qr.rows.len() > ps as usize {
+                        qr.rows.truncate(ps as usize);
+                    }
+                    if let Some(first_stmt) = qr.statement_results.first_mut() {
+                        if first_stmt.rows.len() > ps as usize {
+                            first_stmt.rows.truncate(ps as usize);
+                        }
+                        first_stmt.has_more = has_more;
+                        first_stmt.truncated = false;
+                        first_stmt.affected_rows = first_stmt.rows.len() as u64;
+                        first_stmt.message = format!(
+                            "第 {requested_page} 页 · 返回 {} 行{}",
+                            first_stmt.rows.len(),
+                            if has_more { "（还有更多数据）" } else { "" }
+                        );
+                    }
+                    qr.paginated = true;
+                    qr.page = Some(requested_page);
+                    qr.page_size = Some(ps);
+                    qr.has_more = has_more;
+                    qr.truncated = false;
+                    qr.affected_rows = qr.rows.len() as u64;
+                    qr.message = format!(
+                        "第 {requested_page} 页 · 返回 {} 行{}",
+                        qr.rows.len(),
+                        if has_more { "（还有更多数据）" } else { "" }
+                    );
+                }
+            }
+            qr
+        })
+        .map_err(|e| format!("{e:#}"))
     };
 
     let entry = match &final_res {

@@ -11,6 +11,7 @@ import {
   Columns3,
   Copy,
   CopyPlus,
+  History,
   Maximize2,
   Plus,
   RefreshCw,
@@ -18,7 +19,6 @@ import {
   Search,
   Square,
   Trash2,
-  Undo2,
   Wrench,
   X,
   Filter,
@@ -26,8 +26,19 @@ import {
 import { api, formatSqlLiteralFrontend } from '../api/tauri';
 import { CellDetailModal } from './CellDetailModal';
 import { FerroSelect } from './FerroSelect';
+import { MutationHistoryModal } from './MutationHistoryModal';
 import { WhereFilterInput } from './WhereFilterInput';
 import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  buildMutationBundle,
+  clearTableCommitHistory,
+  deleteTableCommitRecord,
+  listTableCommitHistory,
+  markCommitRolledBack,
+  pushTableCommitHistory,
+  type BuildMutationBundleResult,
+  type TableCommitRecord,
+} from '../utils/mutationHistory';
 import {
   formatRowsAsInsertSql,
   formatRowsAsJson,
@@ -49,7 +60,6 @@ import type {
   CellValue,
   ConnectionConfig,
   QueryResult,
-  RowMutation,
   TableSchema,
 } from '../types/ferro';
 
@@ -172,6 +182,10 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [highlightedCol, setHighlightedCol] = useState<string | null>(null);
 
   const [cellDetail, setCellDetail] = useState<CellDetailState | null>(null);
+  const [commitHistory, setCommitHistory] = useState<TableCommitRecord[]>(() =>
+    listTableCommitHistory(tableKey),
+  );
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [rowCtxMenu, setRowCtxMenu] = useState<{
     x: number;
     y: number;
@@ -199,7 +213,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const activeQueryIdRef = useRef<string | null>(null);
   const loadTokenRef = useRef(0);
   const undoStackRef = useRef<UndoSnapshot[]>([]);
-  const [undoDepth, setUndoDepth] = useState(0);
   const prevTableKeyRef = useRef(tableKey);
 
   useEffect(() => {
@@ -224,6 +237,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     setColSearch('');
     setHighlightedCol(null);
     setCellDetail(null);
+    setCommitHistory(listTableCommitHistory(tableKey));
+    setHistoryModalOpen(false);
     setRowCtxMenu(null);
     lastSelectedRowPosRef.current = null;
   }, [tableKey]);
@@ -280,7 +295,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       setDeletedRowIndices(new Set());
       setSelectedRows(new Set());
       undoStackRef.current = [];
-      setUndoDepth(0);
       lastSelectedRowPosRef.current = null;
       lastAddedInsIdRef.current = null;
       setEditing(null);
@@ -437,96 +451,126 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     return list;
   }, [baseRows, insertedRows]);
 
-  const buildMutationsAndPreview = useCallback((): {
-    mutations: RowMutation[];
-    previewSql: string;
-  } => {
-    const mutations: RowMutation[] = [];
-    const previewLines: string[] = [];
+  const autoIncrementCols = useMemo(
+    () => (schema?.columns ?? []).filter((c) => c.autoIncrement).map((c) => c.name),
+    [schema],
+  );
 
-    // Group dirty updates by original row index
-    const updatesByRow = new Map<number, Record<string, CellValue>>();
-    for (const [key, val] of Object.entries(dirtyCells)) {
-      const sep = key.indexOf(':');
-      const rIdx = Number(key.slice(0, sep));
-      const colName = key.slice(sep + 1);
-      if (rIdx >= baseRows.length) continue;
-      if (deletedRowIndices.has(rIdx)) continue;
-      const map = updatesByRow.get(rIdx) ?? {};
-      map[colName] = val;
-      updatesByRow.set(rIdx, map);
-    }
-
-    for (const [rIdx, changes] of updatesByRow.entries()) {
-      const row = baseRows[rIdx];
-      const primaryKeys: Record<string, CellValue> = {};
-      for (const pk of pkColumns) {
-        const cIdx = cols.findIndex((c) => c.name === pk);
-        if (cIdx >= 0) primaryKeys[pk] = row[cIdx];
-      }
-      mutations.push({ kind: 'update', primaryKeys, changes });
-      const setStr = Object.entries(changes)
-        .map(([k, v]) => `${k} = ${formatSqlLiteralFrontend(conn.driver, v)}`)
-        .join(', ');
-      const whereStr = Object.entries(primaryKeys)
-        .map(([k, v]) => `${k} = ${formatSqlLiteralFrontend(conn.driver, v)}`)
-        .join(' AND ');
-      previewLines.push(`UPDATE ${tableName} SET ${setStr} WHERE ${whereStr};`);
-    }
-
-    // Deleted rows
-    for (const rIdx of deletedRowIndices) {
-      const row = baseRows[rIdx];
-      if (!row) continue;
-      const primaryKeys: Record<string, CellValue> = {};
-      for (const pk of pkColumns) {
-        const cIdx = cols.findIndex((c) => c.name === pk);
-        if (cIdx >= 0) primaryKeys[pk] = row[cIdx];
-      }
-      mutations.push({ kind: 'delete', primaryKeys });
-      const whereStr = Object.entries(primaryKeys)
-        .map(([k, v]) => `${k} = ${formatSqlLiteralFrontend(conn.driver, v)}`)
-        .join(' AND ');
-      previewLines.push(`DELETE FROM ${tableName} WHERE ${whereStr};`);
-    }
-
-    // Inserted rows (emit in visual display order)
-    for (const item of displayRows) {
-      if (item.kind !== 'inserted') continue;
-      const cleanValues: Record<string, CellValue> = {};
-      for (const [k, v] of Object.entries(item.entry.values)) {
-        if (v !== undefined) cleanValues[k] = v;
-      }
-      mutations.push({ kind: 'insert', values: cleanValues });
-      const colList = Object.keys(cleanValues).join(', ');
-      const valList = Object.values(cleanValues)
-        .map((v) => formatSqlLiteralFrontend(conn.driver, v))
-        .join(', ');
-      previewLines.push(`INSERT INTO ${tableName} (${colList}) VALUES (${valList});`);
-    }
-
-    return { mutations, previewSql: previewLines.join('\n') };
-  }, [dirtyCells, displayRows, deletedRowIndices, cols, baseRows, pkColumns, conn.driver, tableName]);
+  const buildMutationsAndPreview = useCallback((): BuildMutationBundleResult => {
+    return buildMutationBundle({
+      driver: conn.driver,
+      tableName,
+      cols,
+      baseRows,
+      dirtyCells,
+      deletedRowIndices,
+      insertedEntries: displayRows
+        .filter((d): d is Extract<DisplayRow, { kind: 'inserted' }> => d.kind === 'inserted')
+        .map((d) => ({ values: d.entry.values })),
+      pkColumns,
+      autoIncrementCols,
+    });
+  }, [
+    conn.driver,
+    tableName,
+    cols,
+    baseRows,
+    dirtyCells,
+    deletedRowIndices,
+    displayRows,
+    pkColumns,
+    autoIncrementCols,
+  ]);
 
   const pendingCount =
     Object.keys(dirtyCells).length + insertedRows.length + deletedRowIndices.size;
 
   const executeCommit = useCallback(async () => {
-    const { mutations } = buildMutationsAndPreview();
-    if (mutations.length === 0) return;
+    const bundle = buildMutationsAndPreview();
+    if (bundle.mutations.length === 0) return;
     try {
       const affected = await api.applyTableMutations({
         connectionId: conn.id,
         database,
         tableName,
-        mutations,
+        mutations: bundle.mutations,
       });
-      onNotify(`已提交变更 · 影响 ${affected} 行`);
+      const record: TableCommitRecord = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        tableKey,
+        connectionId: conn.id,
+        database,
+        tableName,
+        driver: conn.driver,
+        committedAt: new Date().toISOString(),
+        affectedRows: affected,
+        summary: bundle.summary,
+        items: bundle.items,
+        forwardSql: bundle.previewSql,
+        rollbackMutations: bundle.rollbackMutations,
+        rollbackSql: bundle.rollbackSql,
+        hasApproximateRollback: bundle.hasApproximateRollback,
+        hasMssqlIdentityRestore: bundle.hasMssqlIdentityRestore,
+        unrollbackableCount: bundle.unrollbackableCount,
+        rolledBackAt: null,
+      };
+      setCommitHistory(pushTableCommitHistory(record));
+      onNotify(`已提交变更 · 影响 ${affected} 行（已记录快照，可在「变更历史」回滚）`);
       await loadData();
     } catch (err) {
       onNotify(`提交变更失败: ${String(err)}`, true);
     }
-  }, [buildMutationsAndPreview, conn.id, database, tableName, onNotify, loadData]);
+  }, [
+    buildMutationsAndPreview,
+    conn.id,
+    conn.driver,
+    database,
+    tableName,
+    tableKey,
+    onNotify,
+    loadData,
+  ]);
+
+  const handleRequestRollback = useCallback(
+    (record: TableCommitRecord) => {
+      if (record.rollbackMutations.length === 0) {
+        onNotify('该次提交没有可自动执行的回滚语句', true);
+        return;
+      }
+      setHistoryModalOpen(false);
+      const runRollback = async () => {
+        try {
+          const affected = await api.applyTableMutations({
+            connectionId: conn.id,
+            database,
+            tableName,
+            mutations: record.rollbackMutations,
+          });
+          setCommitHistory(markCommitRolledBack(tableKey, record.id));
+          onNotify(`已回滚该次提交 · 影响 ${affected} 行`);
+          await loadData();
+        } catch (err) {
+          onNotify(`回滚失败: ${String(err)}`, true);
+        }
+      };
+      if (conn.env === 'prod') {
+        onRequestProdConfirm(record.rollbackSql, runRollback);
+      } else {
+        onShowSqlPreview(record.rollbackSql, runRollback);
+      }
+    },
+    [
+      conn.id,
+      conn.env,
+      database,
+      tableName,
+      tableKey,
+      onNotify,
+      loadData,
+      onRequestProdConfirm,
+      onShowSqlPreview,
+    ],
+  );
 
   const handleRequestCommit = useCallback(() => {
     const { mutations, previewSql } = buildMutationsAndPreview();
@@ -578,7 +622,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       deletedRowIndices: Array.from(deletedRowIndices),
     };
     undoStackRef.current = [...undoStackRef.current.slice(-29), snap];
-    setUndoDepth(undoStackRef.current.length);
   }, [dirtyCells, insertedRows, deletedRowIndices]);
 
   const handleUndo = useCallback(() => {
@@ -586,7 +629,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     if (stack.length === 0) return;
     const prev = stack[stack.length - 1];
     undoStackRef.current = stack.slice(0, -1);
-    setUndoDepth(undoStackRef.current.length);
     setDirtyCells(prev.dirtyCells);
     setInsertedRows(prev.insertedRows);
     setDeletedRowIndices(new Set(prev.deletedRowIndices));
@@ -715,22 +757,24 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 
   const handleAddRow = () => {
     pushUndoSnapshot();
+    const autoIncSet = new Set(autoIncrementCols);
+    const isAutoCol = (col: (typeof cols)[number]) =>
+      autoIncSet.has(col.name) || (col.isPrimaryKey && col.dataType.toUpperCase().includes('INT'));
+
     const blank: Record<string, CellValue> = {};
     for (const col of cols) {
-      if (col.isPrimaryKey && col.dataType.toUpperCase().includes('INT')) {
+      if (isAutoCol(col)) {
         continue; // allow auto-increment
       }
-      blank[col.name] = '';
+      blank[col.name] = null;
     }
     const newId = insSeqRef.current++;
     const newRowKey = `ins:${newId}`;
-    const firstEditableCol =
-      cols.find((col) => !(col.isPrimaryKey && col.dataType.toUpperCase().includes('INT'))) ??
-      cols[0];
+    const firstEditableCol = cols.find((col) => !isAutoCol(col)) ?? cols[0];
     lastAddedInsIdRef.current = newId;
     setInsertedRows((prev) => [...prev, { id: newId, values: blank, afterRowKey: null }]);
     if (firstEditableCol) {
-      startInlineEdit(newRowKey, firstEditableCol.name, blank[firstEditableCol.name] ?? '');
+      startInlineEdit(newRowKey, firstEditableCol.name, blank[firstEditableCol.name] ?? null);
     }
     setInsertedScrollTick((n) => n + 1);
   };
@@ -1093,7 +1137,13 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   useEffect(() => {
     if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (editing !== null || cellDetail !== null || rowCtxMenu !== null || colPickerOpen) {
+      if (
+        editing !== null ||
+        cellDetail !== null ||
+        historyModalOpen ||
+        rowCtxMenu !== null ||
+        colPickerOpen
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -1165,6 +1215,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     isActive,
     editing,
     cellDetail,
+    historyModalOpen,
     rowCtxMenu,
     colPickerOpen,
     selectedRows.size,
@@ -1239,6 +1290,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           autoFocus
           type="text"
           value={editing.draft}
+          placeholder={editing.isNull ? 'NULL' : undefined}
           onChange={(e) =>
             setEditing((ed) => (ed ? { ...ed, draft: e.target.value, isNull: false } : null))
           }
@@ -1430,18 +1482,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             </button>
           )}
 
-          {undoDepth > 0 && (
-            <button
-              type="button"
-              onClick={handleUndo}
-              className="btn-ferro shrink-0"
-              title="撤销上一步未提交修改 (Ctrl+Z)"
-            >
-              <Undo2 size={13} />
-              <span>撤回</span>
-            </button>
-          )}
-
           {pendingCount > 0 && (
             <>
               <button
@@ -1490,6 +1530,32 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           >
             <CopyPlus size={13} />
             <span>{selectedRows.size > 1 ? `复制 (${selectedRows.size})` : '复制'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCommitHistory(listTableCommitHistory(tableKey));
+              setHistoryModalOpen(true);
+            }}
+            className="btn-ferro shrink-0"
+            style={
+              historyModalOpen
+                ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
+                : undefined
+            }
+            title="查看本表已提交变更快照并一键回滚"
+          >
+            <History size={13} />
+            <span>变更历史</span>
+            {commitHistory.length > 0 && (
+              <span
+                className="px-1.5 py-0.5 rounded-full text-[11px] font-mono leading-none"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
+                {commitHistory.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -2247,6 +2313,23 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           if (!cellDetail) return;
           commitInlineEdit(cellDetail.rowKey, cellDetail.colName, val, asNull);
           setCellDetail(null);
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* Committed Table Mutation History & One-Click Rollback Modal */}
+      <MutationHistoryModal
+        open={historyModalOpen}
+        tableName={tableName}
+        database={database}
+        isProd={conn.env === 'prod'}
+        records={commitHistory}
+        onClose={() => setHistoryModalOpen(false)}
+        onRequestRollback={handleRequestRollback}
+        onDeleteRecord={(id) => setCommitHistory(deleteTableCommitRecord(tableKey, id))}
+        onClearAll={() => {
+          setCommitHistory(clearTableCommitHistory(tableKey));
+          onNotify('已清空本表变更历史');
         }}
         onNotify={onNotify}
       />

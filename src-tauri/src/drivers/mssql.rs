@@ -120,10 +120,12 @@ impl MssqlDriver {
                 }
             }
             let stmt_start = Instant::now();
+            let max_rows = cancel.as_ref().and_then(|c| c.max_rows);
             let expects_rows = statement_expects_result_set(DbDriver::Mssql, stmt);
             if expects_rows {
                 let mut meta_cols: Vec<QueryColumnMeta> = Vec::new();
                 let mut stmt_rows: Vec<Row> = Vec::new();
+                let mut stmt_truncated = false;
                 let stream_res: Result<()> = {
                     match c.query(stmt.as_str(), &[]).await {
                         Ok(mut stream) => loop {
@@ -141,7 +143,13 @@ impl MssqlDriver {
                                             .collect();
                                     }
                                 }
-                                Ok(Some(QueryItem::Row(row))) => stmt_rows.push(row),
+                                Ok(Some(QueryItem::Row(row))) => {
+                                    if max_rows.is_some_and(|cap| stmt_rows.len() >= cap) {
+                                        stmt_truncated = true;
+                                        break Ok(());
+                                    }
+                                    stmt_rows.push(row);
+                                }
                                 Ok(None) => break Ok(()),
                                 Err(e) => {
                                     break Err(anyhow::Error::from(e)).with_context(|| {
@@ -161,6 +169,11 @@ impl MssqlDriver {
                 }
                 let stmt_ms = stmt_start.elapsed().as_millis() as u64;
                 let qr = mssql_rows_to_result(stmt_rows, &HashSet::new(), stmt_ms, None, meta_cols);
+                let msg = if stmt_truncated {
+                    format!("{}（已截断，仅显示前 {} 行）", qr.message, qr.rows.len())
+                } else {
+                    qr.message
+                };
                 statement_results.push(StatementResult {
                     index: i + 1,
                     sql_preview: sql_preview_snippet(stmt),
@@ -168,7 +181,9 @@ impl MssqlDriver {
                     rows: qr.rows,
                     affected_rows: qr.affected_rows,
                     execution_ms: stmt_ms,
-                    message: qr.message,
+                    message: msg,
+                    has_more: stmt_truncated,
+                    truncated: stmt_truncated,
                 });
             } else {
                 let done = match c.execute(stmt.as_str(), &[]).await {
@@ -191,6 +206,8 @@ impl MssqlDriver {
                     affected_rows: stmt_affected,
                     execution_ms: stmt_ms,
                     message: format!("执行成功 · 影响 {stmt_affected} 行 · 耗时 {stmt_ms}ms"),
+                    has_more: false,
+                    truncated: false,
                 });
             }
         }
@@ -220,6 +237,11 @@ impl MssqlDriver {
                 execution_ms: elapsed,
                 message: msg,
                 statement_results,
+                has_more: p.has_more,
+                truncated: p.truncated,
+                page: None,
+                page_size: None,
+                paginated: false,
             })
         } else {
             Ok(QueryResult {
@@ -230,6 +252,11 @@ impl MssqlDriver {
                 execution_ms: elapsed,
                 message: format!("执行成功 · 影响 {total_affected} 行 · 耗时 {elapsed}ms"),
                 statement_results,
+                has_more: false,
+                truncated: false,
+                page: None,
+                page_size: None,
+                paginated: false,
             })
         }
     }
@@ -326,6 +353,11 @@ fn mssql_rows_to_result(
         execution_ms: elapsed_ms,
         message: format!("查询成功 · 返回 {cnt} 行"),
         statement_results: Vec::new(),
+        has_more: false,
+        truncated: false,
+        page: None,
+        page_size: None,
+        paginated: false,
     }
 }
 

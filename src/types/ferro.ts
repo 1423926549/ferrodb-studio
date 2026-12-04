@@ -155,6 +155,8 @@ export interface StatementResult {
   affectedRows: number;
   executionMs: number;
   message: string;
+  hasMore?: boolean;
+  truncated?: boolean;
 }
 
 export interface QueryResult {
@@ -165,6 +167,11 @@ export interface QueryResult {
   executionMs: number;
   message: string;
   statementResults?: StatementResult[];
+  hasMore?: boolean;
+  truncated?: boolean;
+  page?: number | null;
+  pageSize?: number | null;
+  paginated?: boolean;
 }
 
 export type RowMutation =

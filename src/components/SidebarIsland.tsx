@@ -53,6 +53,7 @@ interface SidebarIslandProps {
   connectedIds: Set<string>;
   connectingId: string | null;
   loadingDbKeys: Set<string>;
+  refreshingConnIds: Set<string>;
   connRefreshEpoch?: Record<string, number>;
   width?: number;
   savedScripts: SavedSqlScript[];
@@ -150,6 +151,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   connectedIds,
   connectingId,
   loadingDbKeys,
+  refreshingConnIds,
   connRefreshEpoch,
   width = 285,
   savedScripts,
@@ -500,7 +502,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
         });
         if (conn.driver !== 'redis') {
           items.push({
-            label: '刷新对象树',
+            label: conn.driver === 'sqlite' ? '刷新对象树' : '刷新数据库列表',
             icon: <RefreshCw size={13} />,
             onClick: () => {
               invalidateSchemasByPrefix(`${conn.id}:`);
@@ -1391,6 +1393,7 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
             {items.map((conn) => {
               const isConnected = connectedIds.has(conn.id);
               const isConnecting = connectingId === conn.id;
+              const isRefreshingConn = refreshingConnIds.has(conn.id);
               const isActive = activeConnId === conn.id;
               const isExpanded = hasFilter ? isConnected : expandedConns.has(conn.id);
               const tree = trees[conn.id];
@@ -1452,7 +1455,13 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                         style={{ color: 'var(--text-muted)' }}
                         title={isConnected && isExpanded ? '收起对象树' : '展开对象树'}
                       >
-                        {isConnected && isExpanded ? (
+                        {isRefreshingConn ? (
+                          <RefreshCw
+                            size={13}
+                            className="animate-spin shrink-0"
+                            style={{ color: 'var(--accent)' }}
+                          />
+                        ) : isConnected && isExpanded ? (
                           <ChevronDown size={14} />
                         ) : (
                           <ChevronRight size={14} />

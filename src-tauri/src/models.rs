@@ -215,6 +215,10 @@ pub struct StatementResult {
     pub affected_rows: u64,
     pub execution_ms: u64,
     pub message: String,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +232,16 @@ pub struct QueryResult {
     pub message: String,
     #[serde(default)]
     pub statement_results: Vec<StatementResult>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub page_size: Option<u32>,
+    #[serde(default)]
+    pub paginated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +276,10 @@ pub struct ExecuteSqlRequest {
     pub sql: String,
     #[serde(default)]
     pub query_id: Option<String>,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub page_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   autocompletion,
@@ -23,11 +23,16 @@ import {
 import { tags } from '@lezer/highlight';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   BookmarkPlus,
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
+  Columns3,
   Copy,
   Database,
   GitBranch,
@@ -442,8 +447,24 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const [saveScriptOpen, setSaveScriptOpen] = useState(false);
   const [scriptNameDraft, setScriptNameDraft] = useState('');
   const [subTab, setSubTab] = useState<'results' | 'messages' | 'history'>('results');
+  const [queryPageSize, setQueryPageSize] = useState<number>(500);
+  const lastExecutedRef = useRef<{
+    sql: string;
+    mode: 'cursor' | 'all' | 'explain';
+  } | null>(null);
   const [resultWhereInput, setResultWhereInput] = useState('');
   const [appliedResultWhere, setAppliedResultWhere] = useState('');
+  const [resultSortColIdx, setResultSortColIdx] = useState<number | null>(null);
+  const [resultSortDir, setResultSortDir] = useState<'asc' | 'desc'>('asc');
+  const [hiddenResultCols, setHiddenResultCols] = useState<Set<string>>(new Set());
+  const [colPickerOpen, setColPickerOpen] = useState(false);
+  const [colPickerCoords, setColPickerCoords] = useState<{ top: number; left: number } | null>(
+    null,
+  );
+  const [colSearch, setColSearch] = useState('');
+  const [highlightedResultCol, setHighlightedResultCol] = useState<string | null>(null);
+  const colPickerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const colPickerMenuRef = useRef<HTMLDivElement | null>(null);
   const [selectedResultRows, setSelectedResultRows] = useState<Set<number>>(new Set());
   const lastSelectedRowPosRef = useRef<number | null>(null);
   const resultScrollRef = useRef<HTMLDivElement | null>(null);
@@ -693,11 +714,15 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   }, [refreshHistory]);
 
   const runSql = useCallback(
-    async (mode: 'cursor' | 'all' | 'explain' = 'cursor') => {
+    async (
+      mode: 'cursor' | 'all' | 'explain' = 'all',
+      opts?: { sqlOverride?: string; page?: number; pageSizeOverride?: number },
+    ) => {
+      const isPaging = opts?.page !== undefined;
       const view = viewRef.current;
       const fullDoc = view ? view.state.doc.toString() : sqlText;
-      let queryToRun = fullDoc;
-      if (view) {
+      let queryToRun = opts?.sqlOverride ?? fullDoc;
+      if (opts?.sqlOverride === undefined && view) {
         const sel = view.state.selection.main;
         if (!sel.empty) {
           queryToRun = view.state.sliceDoc(sel.from, sel.to);
@@ -714,9 +739,12 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
 
       const isExplainRun =
         mode === 'explain' || /^\s*explain\b/i.test(queryToRun.trim());
-      if (mode === 'explain') {
+      if (mode === 'explain' && opts?.sqlOverride === undefined) {
         queryToRun = buildExplainSql(conn.driver, queryToRun);
       }
+
+      const targetPage = Math.max(1, opts?.page ?? 1);
+      const effectivePageSize = isExplainRun ? 0 : (opts?.pageSizeOverride ?? queryPageSize);
 
       const reqToken = ++runTokenRef.current;
       const queryId =
@@ -731,8 +759,12 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           database,
           sql: queryToRun,
           queryId,
+          page: targetPage,
+          pageSize: effectivePageSize,
         });
         if (reqToken !== runTokenRef.current) return;
+
+        lastExecutedRef.current = isExplainRun ? null : { sql: queryToRun, mode };
 
         const stmtList = res.statementResults ?? [];
         let defaultIdx = 0;
@@ -747,11 +779,20 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         setResult(res);
         setLastRunWasExplain(isExplainRun);
         setActiveStmtIdx(Math.max(0, defaultIdx));
-        setResultWhereInput('');
-        setAppliedResultWhere('');
+        setResultSortColIdx(null);
         setSelectedResultRows(new Set());
         lastSelectedRowPosRef.current = null;
         setRowCtxMenu(null);
+        if (!isPaging) {
+          setResultWhereInput('');
+          setAppliedResultWhere('');
+          setHiddenResultCols(new Set());
+          setColPickerOpen(false);
+        } else {
+          requestAnimationFrame(() => {
+            resultScrollRef.current?.scrollTo({ top: 0 });
+          });
+        }
 
         const nowStr = new Date().toTimeString().slice(0, 8);
         if (stmtList.length > 1) {
@@ -788,7 +829,44 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         }
       }
     },
-    [conn.id, conn.driver, database, sqlText, refreshHistory],
+    [conn.id, conn.driver, database, sqlText, queryPageSize, refreshHistory],
+  );
+
+  const goToResultPage = useCallback(
+    (nextPage: number) => {
+      const last = lastExecutedRef.current;
+      if (!last || running || nextPage < 1) return;
+      void runSql(last.mode, { sqlOverride: last.sql, page: nextPage });
+    },
+    [running, runSql],
+  );
+
+  const handlePageSizeChange = useCallback(
+    (rawVal: string) => {
+      const prevSize = queryPageSize;
+      const nextSize = Number(rawVal);
+      if (Number.isNaN(nextSize)) return;
+      setQueryPageSize(nextSize);
+      const last = lastExecutedRef.current;
+      const canRerun = Boolean(
+        result &&
+          last &&
+          last.mode !== 'explain' &&
+          !running &&
+          (result.paginated ||
+            result.truncated ||
+            result.statementResults?.some((s) => s.truncated) ||
+            (prevSize === 0 && result.columns.length > 0)),
+      );
+      if (canRerun && last) {
+        void runSql(last.mode, {
+          sqlOverride: last.sql,
+          page: 1,
+          pageSizeOverride: nextSize,
+        });
+      }
+    },
+    [queryPageSize, result, running, runSql],
   );
 
   const cancelRun = async () => {
@@ -848,14 +926,14 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       {
         key: 'Mod-Enter',
         run: () => {
-          runRef.current('cursor');
+          runRef.current('all');
           return true;
         },
       },
       {
         key: 'Mod-Shift-Enter',
         run: () => {
-          runRef.current('all');
+          runRef.current('cursor');
           return true;
         },
       },
@@ -955,8 +1033,14 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
 
   const stmtResults = result?.statementResults ?? [];
   const activeStmt = stmtResults.length > 0 ? stmtResults[activeStmtIdx] ?? stmtResults[0] : null;
-  const activeCols = activeStmt ? activeStmt.columns : result?.columns ?? [];
-  const activeRows = activeStmt ? activeStmt.rows : result?.rows ?? [];
+  const activeCols = useMemo(
+    () => (activeStmt ? activeStmt.columns : result?.columns ?? []),
+    [activeStmt, result],
+  );
+  const activeRows = useMemo(
+    () => (activeStmt ? activeStmt.rows : result?.rows ?? []),
+    [activeStmt, result],
+  );
   const activeMsg = activeStmt ? activeStmt.message : result?.message ?? '';
 
   const resultFilterColumns: WhereColumnMeta[] = useMemo(
@@ -968,6 +1052,36 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     () => filterResultRowsByWhere(activeCols, activeRows, appliedResultWhere),
     [activeCols, activeRows, appliedResultWhere],
   );
+
+  const displayIndexedRows = useMemo(() => {
+    if (
+      resultSortColIdx === null ||
+      resultSortColIdx < 0 ||
+      resultSortColIdx >= activeCols.length
+    ) {
+      return filteredIndexedRows;
+    }
+    const dirFactor = resultSortDir === 'asc' ? 1 : -1;
+    const compareVals = (a: CellValue, b: CellValue): number => {
+      const aNull = a === null || a === undefined;
+      const bNull = b === null || b === undefined;
+      if (aNull && bNull) return 0;
+      if (aNull) return 1; // Always keep NULL at bottom
+      if (bNull) return -1;
+      if (typeof a === 'number' && typeof b === 'number') {
+        return (a - b) * dirFactor;
+      }
+      if (typeof a === 'boolean' && typeof b === 'boolean') {
+        return (Number(a) - Number(b)) * dirFactor;
+      }
+      const sa = typeof a === 'object' ? JSON.stringify(a) : String(a);
+      const sb = typeof b === 'object' ? JSON.stringify(b) : String(b);
+      return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' }) * dirFactor;
+    };
+    return filteredIndexedRows
+      .slice()
+      .sort((x, y) => compareVals(x.row[resultSortColIdx] ?? null, y.row[resultSortColIdx] ?? null));
+  }, [filteredIndexedRows, resultSortColIdx, resultSortDir, activeCols.length]);
 
   const applyResultWhere = useCallback(
     (overrideWhere?: string) => {
@@ -983,6 +1097,22 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     [resultWhereInput],
   );
 
+  const handleSortResultCol = useCallback(
+    (origIdx: number) => {
+      if (resultSortColIdx !== origIdx) {
+        setResultSortColIdx(origIdx);
+        setResultSortDir('asc');
+      } else if (resultSortDir === 'asc') {
+        setResultSortDir('desc');
+      } else {
+        setResultSortColIdx(null);
+      }
+      setSelectedResultRows(new Set());
+      lastSelectedRowPosRef.current = null;
+    },
+    [resultSortColIdx, resultSortDir],
+  );
+
   const {
     startIndex: resultVirtStart,
     endIndex: resultVirtEnd,
@@ -990,7 +1120,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     bottomPad: resultVirtBottomPad,
   } = useVirtualRows({
     scrollRef: resultScrollRef,
-    itemCount: filteredIndexedRows.length,
+    itemCount: displayIndexedRows.length,
     rowHeight: 33,
     overscan: 12,
     enabledThreshold: 60,
@@ -1001,21 +1131,124 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     [conn.driver, activeCols, activeRows, lastRunWasExplain],
   );
 
-  const resultColKeys = useMemo(
-    () => activeCols.map((c, idx) => `${c.name}__${idx}`),
+  const allResultColItems = useMemo(
+    () => activeCols.map((col, origIdx) => ({ col, origIdx, colKey: `${col.name}__${origIdx}` })),
     [activeCols],
   );
+
+  const visibleResultCols = useMemo(() => {
+    if (hiddenResultCols.size === 0) return allResultColItems;
+    const visible = allResultColItems.filter(({ colKey }) => !hiddenResultCols.has(colKey));
+    return visible.length > 0 ? visible : allResultColItems;
+  }, [allResultColItems, hiddenResultCols]);
+
+  const visibleResultColKeys = useMemo(
+    () => visibleResultCols.map(({ colKey }) => colKey),
+    [visibleResultCols],
+  );
+
+  const filteredPickerCols = useMemo(() => {
+    const q = colSearch.trim().toLowerCase();
+    if (!q) return allResultColItems;
+    return allResultColItems.filter(
+      ({ col }) =>
+        col.name.toLowerCase().includes(q) || col.dataType.toLowerCase().includes(q),
+    );
+  }, [allResultColItems, colSearch]);
+
   const {
     tableRef: resultTableRef,
     colWidths: resultColWidths,
     totalTableWidth: resultTotalWidth,
+    justResizedRef: resultJustResizedRef,
     startColResize: startResultColResize,
     resetColWidths: resetResultColWidths,
   } = useColumnResize(
-    resultColKeys,
+    visibleResultColKeys,
     [46],
     `${result?.executionMs ?? 0}:${activeStmtIdx}:${activeCols.length}`,
   );
+
+  useLayoutEffect(() => {
+    if (!colPickerOpen || !colPickerBtnRef.current) return;
+    const rect = colPickerBtnRef.current.getBoundingClientRect();
+    const width = 310;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    setColPickerCoords({ top: rect.bottom + 6, left });
+  }, [colPickerOpen]);
+
+  useEffect(() => {
+    if (!colPickerOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        colPickerBtnRef.current?.contains(target) ||
+        colPickerMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setColPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColPickerOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [colPickerOpen]);
+
+  useEffect(() => {
+    if (!highlightedResultCol) return;
+    const timer = window.setTimeout(() => setHighlightedResultCol(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedResultCol]);
+
+  const toggleResultColumnVisibility = useCallback(
+    (colKey: string) => {
+      setHiddenResultCols((prev) => {
+        const next = new Set(prev);
+        if (next.has(colKey)) {
+          next.delete(colKey);
+        } else {
+          const remaining = allResultColItems.filter((item) => !next.has(item.colKey) && item.colKey !== colKey).length;
+          if (remaining === 0) {
+            onNotify('至少需要保留 1 列可见', true);
+            return prev;
+          }
+          next.add(colKey);
+        }
+        return next;
+      });
+    },
+    [allResultColItems, onNotify],
+  );
+
+  const jumpToResultColumn = useCallback((colKey: string) => {
+    setHiddenResultCols((prev) => {
+      if (!prev.has(colKey)) return prev;
+      const next = new Set(prev);
+      next.delete(colKey);
+      return next;
+    });
+    setColPickerOpen(false);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const escaped =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(colKey)
+            : colKey.replace(/"/g, '\\"');
+        const th = resultTableRef.current?.querySelector<HTMLElement>(
+          `th[data-col-key="${escaped}"]`,
+        );
+        th?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        setHighlightedResultCol(colKey);
+      });
+    });
+  }, [resultTableRef]);
 
   useEffect(() => {
     onMetricsChange(tabId, {
@@ -1130,7 +1363,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
       const end = Math.max(lastSelectedRowPosRef.current, viewIdx);
       const rangeSet = new Set<number>(isToggle ? selectedResultRows : []);
       for (let i = start; i <= end; i += 1) {
-        const rowItem = filteredIndexedRows[i];
+        const rowItem = displayIndexedRows[i];
         if (rowItem) rangeSet.add(rowItem.origIdx);
       }
       setSelectedResultRows(rangeSet);
@@ -1303,8 +1536,8 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
   const copyResultRows = async (kind: 'tsv' | 'json' | 'md' | 'insert') => {
     const picked =
       selectedResultRows.size > 0
-        ? filteredIndexedRows.filter((item) => selectedResultRows.has(item.origIdx)).map((i) => i.row)
-        : filteredIndexedRows.map((i) => i.row);
+        ? displayIndexedRows.filter((item) => selectedResultRows.has(item.origIdx)).map((i) => i.row)
+        : displayIndexedRows.map((i) => i.row);
     if (picked.length === 0) {
       onNotify('当前没有可复制的结果行', true);
       return;
@@ -1367,62 +1600,44 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
       >
         <div className="flex items-center gap-2 flex-wrap">
-          {running ? (
-            <button
-              type="button"
-              onClick={() => void cancelRun()}
-              className="btn-ferro w-[144px] justify-center shrink-0"
-              style={{
-                color: 'var(--danger)',
-                borderColor: 'var(--danger)',
-                background: 'var(--danger-soft)',
-              }}
-              title="停止当前正在执行的 SQL"
-            >
-              <Square size={11} fill="currentColor" />
-              <span>停止执行</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            {running ? (
               <button
                 type="button"
-                onClick={() => void runSql('cursor')}
-                className="btn-ferro btn-ferro-accent justify-center shrink-0"
-                title="运行光标所在语句（有选中内容时仅运行选中语句，Ctrl+Enter）"
+                onClick={() => void cancelRun()}
+                className="btn-ferro w-[74px] justify-center shrink-0"
+                style={{
+                  color: 'var(--danger)',
+                  borderColor: 'var(--danger)',
+                  background: 'var(--danger-soft)',
+                }}
+                title="停止当前正在执行的 SQL"
               >
-                <Play size={13} fill="currentColor" />
-                <span>运行当前 (Ctrl+Enter)</span>
+                <Square size={11} fill="currentColor" />
+                <span>停止</span>
               </button>
+            ) : (
               <button
                 type="button"
                 onClick={() => void runSql('all')}
-                className="btn-ferro shrink-0"
-                title="运行整个编辑器脚本（有选中内容时运行选中语句，Ctrl+Shift+Enter）"
+                className="btn-ferro btn-ferro-accent w-[74px] justify-center shrink-0"
+                title="运行 SQL（有选中内容时运行选中，否则运行全部，Ctrl+Enter）"
               >
-                <Play size={12} />
-                <span>运行全部</span>
+                <Play size={13} fill="currentColor" />
+                <span>运行</span>
               </button>
-              <button
-                type="button"
-                onClick={() => void runSql('explain')}
-                className="btn-ferro shrink-0"
-                title="查看当前/选中 SQL 语句的数据库执行计划 (EXPLAIN)"
-              >
-                <GitBranch size={13} />
-                <span>执行计划</span>
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={formatSqlDocument}
-            className="btn-ferro"
-            title="词法级 SQL 格式化（有选中内容时仅格式化选中部分）"
-          >
-            <Sparkles size={13} />
-            <span>格式化</span>
-          </button>
+            )}
+            <button
+              type="button"
+              disabled={running}
+              onClick={() => void runSql('explain')}
+              className="btn-ferro shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+              title="查看当前/选中 SQL 语句的数据库执行计划 (EXPLAIN)"
+            >
+              <GitBranch size={13} />
+              <span>执行计划</span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -1620,7 +1835,9 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
 
         {result && (
           <span className="mono-num" style={{ color: 'var(--success)' }}>
-            总耗时 {result.executionMs}ms · {activeRows.length} 行
+            {result.paginated
+              ? `总耗时 ${result.executionMs}ms · 第 ${result.page ?? 1} 页 · ${activeRows.length} 行${result.hasMore ? '（还有更多）' : ''}`
+              : `总耗时 ${result.executionMs}ms · ${activeRows.length} 行`}
           </span>
         )}
       </div>
@@ -1641,6 +1858,9 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                   setActiveStmtIdx(idx);
                   setResultWhereInput('');
                   setAppliedResultWhere('');
+                  setResultSortColIdx(null);
+                  setHiddenResultCols(new Set());
+                  setColPickerOpen(false);
                   setSelectedResultRows(new Set());
                   lastSelectedRowPosRef.current = null;
                   setRowCtxMenu(null);
@@ -1667,42 +1887,173 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
         <div className="flex-1 min-h-0 flex flex-col">
           {result && activeCols.length > 0 ? (
             <>
-              {/* WHERE Filter Bar */}
+              {/* WHERE Filter + Column Picker + Pagination Bar */}
               <div
-                className="px-4 py-1.5 border-b flex items-center gap-2 text-xs shrink-0"
+                className="px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
                 style={{ borderColor: 'var(--border-color)', background: 'var(--surface-bg)' }}
               >
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    applyResultWhere();
-                  }}
-                  className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[380px]"
-                >
-                  <WhereFilterInput
-                    value={resultWhereInput}
-                    appliedWhere={appliedResultWhere}
-                    onChange={setResultWhereInput}
-                    onSubmit={applyResultWhere}
-                    columns={resultFilterColumns}
-                    driver={conn.driver}
-                    placeholder="WHERE 条件过滤 (回车执行)..."
-                    className="flex-1 min-w-[180px] max-w-[300px]"
-                  />
-                  <button type="submit" className="btn-ferro shrink-0">
-                    筛选
-                  </button>
-                </form>
+                <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      applyResultWhere();
+                    }}
+                    className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[360px]"
+                  >
+                    <WhereFilterInput
+                      value={resultWhereInput}
+                      appliedWhere={appliedResultWhere}
+                      onChange={setResultWhereInput}
+                      onSubmit={applyResultWhere}
+                      columns={resultFilterColumns}
+                      driver={conn.driver}
+                      placeholder="WHERE 条件过滤 (回车执行)..."
+                      className="flex-1 min-w-[160px] max-w-[280px]"
+                    />
+                    <button type="submit" className="btn-ferro shrink-0">
+                      筛选
+                    </button>
+                  </form>
 
-                {resultWhereError ? (
-                  <span className="text-[11px] truncate" style={{ color: 'var(--danger)' }}>
-                    {resultWhereError}
-                  </span>
-                ) : appliedResultWhere.trim() ? (
-                  <span className="mono-num text-[11px] shrink-0" style={{ color: 'var(--accent)' }}>
-                    匹配 {filteredIndexedRows.length} / {activeRows.length} 行
-                  </span>
-                ) : null}
+                  <button
+                    ref={colPickerBtnRef}
+                    type="button"
+                    onClick={() => {
+                      setColSearch('');
+                      setColPickerOpen((prev) => !prev);
+                    }}
+                    className="btn-ferro shrink-0"
+                    style={
+                      hiddenResultCols.size > 0 || colPickerOpen
+                        ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
+                        : undefined
+                    }
+                    title="快速定位列或切换列显示"
+                  >
+                    <Columns3 size={13} />
+                    <span>列</span>
+                    {hiddenResultCols.size > 0 && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full text-[11px] font-mono leading-none"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        {visibleResultCols.length}/{activeCols.length}
+                      </span>
+                    )}
+                  </button>
+
+                  {resultSortColIdx !== null && activeCols[resultSortColIdx] && (
+                    <button
+                      type="button"
+                      onClick={() => setResultSortColIdx(null)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] border cursor-pointer shrink-0 hover:opacity-85"
+                      style={{
+                        borderColor: 'var(--border-strong)',
+                        background: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                      title="点击取消当前列排序"
+                    >
+                      <span>
+                        排序: {activeCols[resultSortColIdx].name}{' '}
+                        {resultSortDir === 'asc' ? '↑' : '↓'}
+                        {(result.hasMore || result.truncated || activeStmt?.truncated)
+                          ? ' (当前页)'
+                          : ''}
+                      </span>
+                      <X size={11} />
+                    </button>
+                  )}
+
+                  {resultWhereError ? (
+                    <span className="text-[11px] truncate" style={{ color: 'var(--danger)' }}>
+                      {resultWhereError}
+                    </span>
+                  ) : appliedResultWhere.trim() ? (
+                    <span className="mono-num text-[11px] shrink-0" style={{ color: 'var(--accent)' }}>
+                      匹配 {displayIndexedRows.length} / {activeRows.length} 行
+                    </span>
+                  ) : null}
+                </div>
+
+                {/* Auto Pagination or Truncation Status */}
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {result.paginated ? (
+                    <div className="flex items-center gap-1.5">
+                      <span className="mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        第 {result.page ?? 1} 页 · {result.hasMore ? '还有更多' : '已末页'}
+                      </span>
+                      <FerroSelect
+                        value={String(queryPageSize)}
+                        options={[
+                          { value: '100', label: '每页 100 行' },
+                          { value: '200', label: '每页 200 行' },
+                          { value: '500', label: '每页 500 行' },
+                          { value: '1000', label: '每页 1,000 行' },
+                          { value: '5000', label: '每页 5,000 行' },
+                          { value: '0', label: '不限制 (全量)' },
+                        ]}
+                        onChange={handlePageSizeChange}
+                        compact
+                        mono
+                        className="min-w-[116px]"
+                        title="调整每页返回行数（未显式指定 LIMIT 的 SELECT 自动分页）"
+                      />
+                      <button
+                        type="button"
+                        disabled={(result.page ?? 1) <= 1 || running}
+                        onClick={() => goToResultPage((result.page ?? 1) - 1)}
+                        className="btn-ferro h-[26px] py-0 px-2 disabled:opacity-40"
+                        title="上一页"
+                      >
+                        <ChevronLeft size={13} />
+                        <span>上一页</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!result.hasMore || running}
+                        onClick={() => goToResultPage((result.page ?? 1) + 1)}
+                        className="btn-ferro h-[26px] py-0 px-2 disabled:opacity-40"
+                        title="下一页"
+                      >
+                        <span>下一页</span>
+                        <ChevronRight size={13} />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      {(activeStmt?.truncated || result.truncated) && (
+                        <span
+                          className="px-2 py-0.5 rounded-md font-mono text-[11px] border"
+                          style={{
+                            borderColor: 'var(--warning)',
+                            background: 'var(--warning-soft)',
+                            color: 'var(--warning)',
+                          }}
+                          title="为防止大结果集卡顿或内存溢出，已自动截断剩余行；可在右侧调整行数上限"
+                        >
+                          已安全截断，仅显示前 {activeRows.length} 行
+                        </span>
+                      )}
+                      <FerroSelect
+                        value={String(queryPageSize)}
+                        options={[
+                          { value: '100', label: '每页 100 行' },
+                          { value: '200', label: '每页 200 行' },
+                          { value: '500', label: '每页 500 行' },
+                          { value: '1000', label: '每页 1,000 行' },
+                          { value: '5000', label: '每页 5,000 行' },
+                          { value: '0', label: '不限制 (全量)' },
+                        ]}
+                        onChange={handlePageSizeChange}
+                        compact
+                        mono
+                        className="min-w-[116px]"
+                        title="调整每页返回行数 / 安全截断上限（未显式指定 LIMIT 的 SELECT 自动分页）"
+                      />
+                    </div>
+                  )}
+                </div>
               </div>
 
               {explainAnalysis && (
@@ -1778,7 +2129,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                   {resultColWidths && (
                     <colgroup>
                       <col style={{ width: 46 }} />
-                      {resultColKeys.map((k) => (
+                      {visibleResultColKeys.map((k) => (
                         <col key={k} style={{ width: `${resultColWidths[k] ?? 150}px` }} />
                       ))}
                     </colgroup>
@@ -1786,17 +2137,46 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                   <thead>
                     <tr>
                       <th style={{ width: 46, textAlign: 'center' }}>#</th>
-                      {activeCols.map((c, colIdx) => {
-                        const colKey = resultColKeys[colIdx];
+                      {visibleResultCols.map(({ col, origIdx, colKey }) => {
+                        const isFlash = highlightedResultCol === colKey;
+                        const isSorted = resultSortColIdx === origIdx;
                         return (
-                          <th key={colKey} data-col-key={colKey}>
+                          <th
+                            key={colKey}
+                            data-col-key={colKey}
+                            onClick={() => {
+                              if (resultJustResizedRef.current) return;
+                              handleSortResultCol(origIdx);
+                            }}
+                            title={`${col.name} (${col.dataType}) · 点击按当前结果集排序`}
+                            className="cursor-pointer hover:opacity-85 transition-colors"
+                            style={
+                              isFlash
+                                ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+                                : undefined
+                            }
+                          >
                             <div className="flex items-center gap-1.5 pr-2 overflow-hidden leading-none">
                               <span className="font-mono text-xs font-semibold leading-none truncate">
-                                {c.name}
+                                {col.name}
                               </span>
                               <span className="opacity-60 font-mono text-[11px] leading-none shrink-0">
-                                {c.dataType}
+                                {col.dataType}
                               </span>
+                              {isSorted &&
+                                (resultSortDir === 'asc' ? (
+                                  <ArrowUp
+                                    size={12}
+                                    className="shrink-0"
+                                    style={{ color: 'var(--accent)' }}
+                                  />
+                                ) : (
+                                  <ArrowDown
+                                    size={12}
+                                    className="shrink-0"
+                                    style={{ color: 'var(--accent)' }}
+                                  />
+                                ))}
                             </div>
                             <div
                               role="separator"
@@ -1818,15 +2198,23 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                     {resultVirtTopPad > 0 && (
                       <tr aria-hidden="true" className="pointer-events-none">
                         <td
-                          colSpan={activeCols.length + 1}
+                          colSpan={visibleResultCols.length + 1}
                           style={{ height: `${resultVirtTopPad}px`, padding: 0, border: 'none' }}
                         />
                       </tr>
                     )}
-                    {filteredIndexedRows
+                    {displayIndexedRows
                       .slice(resultVirtStart, resultVirtEnd)
                       .map(({ row: r, origIdx }, virtOffset) => {
                         const viewIdx = resultVirtStart + virtOffset;
+                        const rowNumber =
+                          result.paginated &&
+                          result.page &&
+                          result.pageSize &&
+                          !appliedResultWhere.trim() &&
+                          resultSortColIdx === null
+                            ? (result.page - 1) * result.pageSize + viewIdx + 1
+                            : viewIdx + 1;
                         const isSelected = selectedResultRows.has(origIdx);
                         const sev = explainAnalysis?.rowSeverities[origIdx];
                         const rowBg = isSelected
@@ -1869,13 +2257,13 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                                 handleRowContextMenu(viewIdx, origIdx, 0, r[0] ?? null, e)
                               }
                             >
-                              {viewIdx + 1}
+                              {rowNumber}
                             </td>
-                            {r.map((cell, cIdx) => {
-                              const colMeta = activeCols[cIdx];
+                            {visibleResultCols.map(({ col, origIdx: cIdx, colKey }) => {
+                              const cell = r[cIdx] ?? null;
                               return (
                                 <td
-                                  key={cIdx}
+                                  key={colKey}
                                   className={`cursor-pointer select-none ${typeof cell === 'number' ? 'mono-num' : ''}`}
                                   style={{
                                     color: cell === null ? 'var(--text-muted)' : 'var(--text-primary)',
@@ -1886,8 +2274,8 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                                   onDoubleClick={(e) => {
                                     e.stopPropagation();
                                     setResultCellDetail({
-                                      colName: colMeta?.name ?? `col_${cIdx + 1}`,
-                                      dataType: colMeta?.dataType,
+                                      colName: col.name ?? `col_${cIdx + 1}`,
+                                      dataType: col.dataType,
                                       value: cell,
                                     });
                                   }}
@@ -1906,15 +2294,15 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
                     {resultVirtBottomPad > 0 && (
                       <tr aria-hidden="true" className="pointer-events-none">
                         <td
-                          colSpan={activeCols.length + 1}
+                          colSpan={visibleResultCols.length + 1}
                           style={{ height: `${resultVirtBottomPad}px`, padding: 0, border: 'none' }}
                         />
                       </tr>
                     )}
-                    {filteredIndexedRows.length === 0 && (
+                    {displayIndexedRows.length === 0 && (
                       <tr>
                         <td
-                          colSpan={activeCols.length + 1}
+                          colSpan={visibleResultCols.length + 1}
                           className="text-center py-8 text-xs"
                           style={{ color: resultWhereError ? 'var(--danger)' : 'var(--text-muted)' }}
                         >
@@ -2121,12 +2509,12 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
               type="button"
               onClick={() => {
                 setRowCtxMenu(null);
-                setSelectedResultRows(new Set(filteredIndexedRows.map((i) => i.origIdx)));
+                setSelectedResultRows(new Set(displayIndexedRows.map((i) => i.origIdx)));
               }}
               className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
             >
               <CheckSquare size={12} style={{ color: 'var(--text-secondary)' }} />
-              <span>全选当前结果 ({filteredIndexedRows.length})</span>
+              <span>全选当前结果 ({displayIndexedRows.length})</span>
             </button>
 
             <button
@@ -2358,6 +2746,106 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
               </span>
               <span className="text-[11px] font-mono opacity-60">Ctrl+S</span>
             </button>
+          </div>,
+          document.querySelector('.ferro-shell') ?? document.body,
+        )}
+
+      {/* Column Locator & Visibility Picker Portal */}
+      {colPickerOpen &&
+        colPickerCoords &&
+        createPortal(
+          <div
+            ref={colPickerMenuRef}
+            style={{
+              position: 'fixed',
+              zIndex: 9999,
+              top: colPickerCoords.top,
+              left: colPickerCoords.left,
+              width: 310,
+              borderRadius: '12px',
+              background: 'var(--surface-elevated)',
+              border: '1px solid var(--border-strong)',
+              boxShadow: 'var(--island-shadow)',
+              backdropFilter: 'blur(14px)',
+              WebkitBackdropFilter: 'blur(14px)',
+              overflow: 'hidden',
+            }}
+          >
+            <div className="p-2 border-b" style={{ borderColor: 'var(--border-color)' }}>
+              <div className="relative">
+                <input
+                  autoFocus
+                  type="text"
+                  value={colSearch}
+                  onChange={(e) => setColSearch(e.target.value)}
+                  placeholder="搜索字段名 / 类型定位..."
+                  className="input-ferro w-full pl-7 font-mono"
+                />
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--text-muted)' }}
+                />
+              </div>
+            </div>
+
+            <div className="nice-scroll p-1" style={{ maxHeight: 280, overflowY: 'auto' }}>
+              {filteredPickerCols.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                  未找到匹配字段
+                </div>
+              ) : (
+                filteredPickerCols.map(({ col, colKey }) => {
+                  const visible = !hiddenResultCols.has(colKey);
+                  return (
+                    <div
+                      key={colKey}
+                      className="w-full rounded-[7px] px-2 py-1.5 flex items-center gap-2 text-xs hover:bg-[var(--surface-hover)]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={visible}
+                        onChange={() => toggleResultColumnVisibility(colKey)}
+                        title={visible ? '隐藏此列' : '显示此列'}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => jumpToResultColumn(colKey)}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer"
+                        title={`${col.name} (${col.dataType})`}
+                      >
+                        <span className="truncate font-mono" style={{ color: 'var(--text-primary)' }}>
+                          {col.name}
+                        </span>
+                        <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {col.dataType}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div
+              className="px-2.5 py-1.5 border-t flex items-center justify-between text-[11px]"
+              style={{
+                borderColor: 'var(--border-color)',
+                background: 'var(--island-bg)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>点击列名横向定位</span>
+              <button
+                type="button"
+                disabled={hiddenResultCols.size === 0}
+                onClick={() => setHiddenResultCols(new Set())}
+                className="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                style={{ color: 'var(--accent)' }}
+              >
+                全部显示
+              </button>
+            </div>
           </div>,
           document.querySelector('.ferro-shell') ?? document.body,
         )}

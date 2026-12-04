@@ -49,6 +49,7 @@ pub struct QueryCancelContext {
     pub cancelled: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
     pub server_handle: Arc<Mutex<Option<ServerCancelHandle>>>,
+    pub max_rows: Option<usize>,
 }
 
 impl QueryCancelContext {
@@ -58,7 +59,13 @@ impl QueryCancelContext {
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_tx,
             server_handle: Arc::new(Mutex::new(None)),
+            max_rows: None,
         }
+    }
+
+    pub fn with_max_rows(mut self, max_rows: Option<usize>) -> Self {
+        self.max_rows = max_rows;
+        self
     }
 
     pub fn trigger_cancel(&self) {
@@ -794,9 +801,220 @@ pub fn is_tls_handshake_error(err: &sqlx::Error) -> bool {
     }
 }
 
+pub fn extract_top_level_keywords(driver: DbDriver, sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut tokens: Vec<String> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // -- line comment
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // # MySQL line comment
+        if driver == DbDriver::Mysql && b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // /* ... */ block comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // 'string'
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && driver != DbDriver::Postgres && driver != DbDriver::Sqlite && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // "quoted ident" or `backtick ident`
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    i += 1;
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // [MSSQL bracket ident]
+        if driver == DbDriver::Mssql && b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    i += 1;
+                    if i < len && bytes[i] == b']' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            if paren_depth == 0 {
+                tokens.push(sql[start..i].to_ascii_uppercase());
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    tokens
+}
+
+pub fn has_explicit_top_level_row_limit(driver: DbDriver, stmt: &str) -> bool {
+    let tokens = extract_top_level_keywords(driver, stmt);
+    if tokens.iter().any(|t| matches!(t.as_str(), "LIMIT" | "OFFSET" | "FETCH")) {
+        return true;
+    }
+    if driver == DbDriver::Mssql {
+        for i in 0..tokens.len() {
+            if tokens[i] == "SELECT" {
+                let mut next = i + 1;
+                if tokens.get(next).is_some_and(|t| t == "DISTINCT" || t == "ALL") {
+                    next += 1;
+                }
+                if tokens.get(next).is_some_and(|t| t == "TOP") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn try_wrap_paginated_select(
+    driver: DbDriver,
+    sql: &str,
+    page: u32,
+    page_size: u32,
+) -> Option<String> {
+    if page_size == 0 {
+        return None;
+    }
+    let stmts = split_sql_statements(sql);
+    if stmts.len() != 1 {
+        return None;
+    }
+    let clean_stmt = stmts[0].trim().trim_end_matches(';').trim_end();
+    if clean_stmt.is_empty() {
+        return None;
+    }
+
+    let tokens = extract_top_level_keywords(driver, clean_stmt);
+    let first = tokens.first()?.as_str();
+    if first != "SELECT" && first != "WITH" {
+        return None;
+    }
+    if first == "WITH" && !tokens.iter().any(|t| t == "SELECT") {
+        return None;
+    }
+    // Reject DML / lock / outfile / explicit limit clauses at outer query level
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" | "FOR" | "LOCK" | "LIMIT" | "OFFSET" | "FETCH"
+        )
+    }) {
+        return None;
+    }
+    if driver == DbDriver::Mssql && has_explicit_top_level_row_limit(driver, clean_stmt) {
+        return None;
+    }
+
+    let fetch_limit = (page_size as u64) + 1;
+    let offset = (page.max(1) as u64 - 1) * (page_size as u64);
+
+    match driver {
+        DbDriver::Mysql | DbDriver::Postgres | DbDriver::Sqlite => {
+            Some(format!("{clean_stmt}\nLIMIT {fetch_limit} OFFSET {offset}"))
+        }
+        DbDriver::Oracle => Some(format!(
+            "{clean_stmt}\nOFFSET {offset} ROWS FETCH NEXT {fetch_limit} ROWS ONLY"
+        )),
+        DbDriver::Mssql => {
+            let has_order_by = tokens.windows(2).any(|w| w[0] == "ORDER" && w[1] == "BY");
+            if has_order_by {
+                Some(format!(
+                    "{clean_stmt}\nOFFSET {offset} ROWS FETCH NEXT {fetch_limit} ROWS ONLY"
+                ))
+            } else {
+                Some(format!(
+                    "{clean_stmt}\nORDER BY (SELECT NULL)\nOFFSET {offset} ROWS FETCH NEXT {fetch_limit} ROWS ONLY"
+                ))
+            }
+        }
+        DbDriver::Redis | DbDriver::Mongodb => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_tls_handshake_error, split_sql_statements};
+    use super::{
+        has_explicit_top_level_row_limit, is_tls_handshake_error, split_sql_statements,
+        try_wrap_paginated_select,
+    };
+    use crate::models::DbDriver;
 
     #[test]
     fn detects_rustls_unknown_protocol_version_io_error() {
@@ -852,5 +1070,103 @@ SELECT COUNT(*) FROM orders;
         let tx_script = "BEGIN; SELECT 1; COMMIT;";
         let stmts3 = split_sql_statements(tx_script);
         assert_eq!(stmts3, vec!["BEGIN", "SELECT 1", "COMMIT"]);
+    }
+
+    #[test]
+    fn rewrites_paginated_select_per_dialect() {
+        let my = try_wrap_paginated_select(DbDriver::Mysql, "SELECT * FROM users;", 2, 100);
+        assert_eq!(my.as_deref(), Some("SELECT * FROM users\nLIMIT 101 OFFSET 100"));
+
+        let pg = try_wrap_paginated_select(
+            DbDriver::Postgres,
+            "-- leading comment\nSELECT id FROM users ORDER BY id DESC",
+            1,
+            50,
+        );
+        assert_eq!(
+            pg.as_deref(),
+            Some("-- leading comment\nSELECT id FROM users ORDER BY id DESC\nLIMIT 51 OFFSET 0")
+        );
+
+        let ora = try_wrap_paginated_select(DbDriver::Oracle, "SELECT id FROM users", 3, 20);
+        assert_eq!(
+            ora.as_deref(),
+            Some("SELECT id FROM users\nOFFSET 40 ROWS FETCH NEXT 21 ROWS ONLY")
+        );
+
+        let ms_no_ord = try_wrap_paginated_select(DbDriver::Mssql, "SELECT * FROM users", 1, 200);
+        assert_eq!(
+            ms_no_ord.as_deref(),
+            Some("SELECT * FROM users\nORDER BY (SELECT NULL)\nOFFSET 0 ROWS FETCH NEXT 201 ROWS ONLY")
+        );
+
+        let ms_with_ord = try_wrap_paginated_select(
+            DbDriver::Mssql,
+            "SELECT * FROM users ORDER BY id DESC",
+            2,
+            200,
+        );
+        assert_eq!(
+            ms_with_ord.as_deref(),
+            Some("SELECT * FROM users ORDER BY id DESC\nOFFSET 200 ROWS FETCH NEXT 201 ROWS ONLY")
+        );
+    }
+
+    #[test]
+    fn skips_pagination_when_unsafe_or_explicit_limit() {
+        assert_eq!(
+            try_wrap_paginated_select(DbDriver::Mysql, "SELECT * FROM users LIMIT 10", 1, 500),
+            None
+        );
+        assert_eq!(
+            try_wrap_paginated_select(DbDriver::Mssql, "SELECT TOP 10 * FROM users", 1, 500),
+            None
+        );
+        assert!(has_explicit_top_level_row_limit(
+            DbDriver::Mssql,
+            "SELECT DISTINCT TOP 5 * FROM users"
+        ));
+        assert_eq!(
+            try_wrap_paginated_select(
+                DbDriver::Postgres,
+                "SELECT * FROM users FETCH FIRST 5 ROWS ONLY",
+                1,
+                500
+            ),
+            None
+        );
+        assert_eq!(
+            try_wrap_paginated_select(DbDriver::Mysql, "SELECT * FROM users FOR UPDATE", 1, 500),
+            None
+        );
+        assert_eq!(
+            try_wrap_paginated_select(DbDriver::Mysql, "EXPLAIN SELECT * FROM users", 1, 500),
+            None
+        );
+        assert_eq!(
+            try_wrap_paginated_select(DbDriver::Mysql, "SELECT 1; SELECT 2;", 1, 500),
+            None
+        );
+        assert_eq!(
+            try_wrap_paginated_select(
+                DbDriver::Postgres,
+                "WITH cte AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM cte)",
+                1,
+                500
+            ),
+            None
+        );
+
+        // Subquery LIMIT must not block outer pagination
+        let sub = try_wrap_paginated_select(
+            DbDriver::Mysql,
+            "WITH cte AS (SELECT * FROM t LIMIT 5) SELECT * FROM cte",
+            1,
+            50,
+        );
+        assert_eq!(
+            sub.as_deref(),
+            Some("WITH cte AS (SELECT * FROM t LIMIT 5) SELECT * FROM cte\nLIMIT 51 OFFSET 0")
+        );
     }
 }

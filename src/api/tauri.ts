@@ -84,8 +84,14 @@ export const api = {
     mutations: RowMutation[];
   }) => invoke<number>('apply_table_mutations', { req }),
 
-  executeSql: (req: { connectionId: string; database?: string; sql: string; queryId?: string }) =>
-    invoke<QueryResult>('execute_sql', { req }),
+  executeSql: (req: {
+    connectionId: string;
+    database?: string;
+    sql: string;
+    queryId?: string;
+    page?: number;
+    pageSize?: number | null;
+  }) => invoke<QueryResult>('execute_sql', { req }),
 
   cancelQuery: (queryId: string) =>
     invoke<CancelQueryResult>('cancel_query', { queryId }),

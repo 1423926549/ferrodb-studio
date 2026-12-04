@@ -80,10 +80,12 @@ export const App: React.FC = () => {
   const [connectedIds, setConnectedIds] = useState<Set<string>>(new Set());
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [loadingDbKeys, setLoadingDbKeys] = useState<Set<string>>(new Set());
+  const [refreshingConnIds, setRefreshingConnIds] = useState<Set<string>>(new Set());
   const [connRefreshEpoch, setConnRefreshEpoch] = useState<Record<string, number>>({});
   const treesRef = useRef(trees);
   treesRef.current = trees;
   const loadingDbKeysRef = useRef<Set<string>>(new Set());
+  const refreshingConnIdsRef = useRef<Set<string>>(new Set());
   const handleLoadDatabaseTablesRef = useRef<
     (connId: string, database: string, force?: boolean) => Promise<void>
   >(async () => {});
@@ -764,25 +766,39 @@ export const App: React.FC = () => {
   );
 
   const handleRefreshTree = async (connId: string) => {
+    if (refreshingConnIdsRef.current.has(connId)) return;
+    refreshingConnIdsRef.current.add(connId);
+    setRefreshingConnIds(new Set(refreshingConnIdsRef.current));
     try {
       const prevTree = treesRef.current[connId];
-      const loadedDbNames = new Set(
+      const prevLoadedByName = new Map(
         (prevTree?.databases ?? [])
           .filter((d) => d.tablesLoaded !== false)
-          .map((d) => d.name),
+          .map((d) => [d.name, d.tables] as const),
       );
       const freshTree = await api.listObjectTree(connId);
-      setTrees((prev) => ({ ...prev, [connId]: freshTree }));
+      const mergedTree: ObjectTree = {
+        ...freshTree,
+        databases: freshTree.databases.map((db) => {
+          const prevTables = prevLoadedByName.get(db.name);
+          if (db.tablesLoaded === false && prevTables !== undefined) {
+            return { ...db, tables: prevTables, tablesLoaded: true };
+          }
+          return db;
+        }),
+      };
+      setTrees((prev) => ({ ...prev, [connId]: mergedTree }));
       setConnRefreshEpoch((prev) => ({ ...prev, [connId]: (prev[connId] ?? 0) + 1 }));
-      const toReload = freshTree.databases
-        .filter((d) => d.tablesLoaded === false && loadedDbNames.has(d.name))
-        .map((d) => d.name);
-      if (toReload.length > 0) {
-        await Promise.all(toReload.map((db) => handleLoadDatabaseTables(connId, db, true)));
+      if (mergedTree.driver === 'sqlite') {
+        notify('对象树已刷新');
+      } else {
+        notify(`数据库列表已刷新（共 ${mergedTree.databases.length} 个数据库）`);
       }
-      notify('对象树已刷新');
     } catch (err) {
-      notify(`刷新对象树失败: ${String(err)}`, true);
+      notify(`刷新数据库列表失败: ${String(err)}`, true);
+    } finally {
+      refreshingConnIdsRef.current.delete(connId);
+      setRefreshingConnIds(new Set(refreshingConnIdsRef.current));
     }
   };
 
@@ -1543,6 +1559,7 @@ export const App: React.FC = () => {
           connectedIds={connectedIds}
           connectingId={connectingId}
           loadingDbKeys={loadingDbKeys}
+          refreshingConnIds={refreshingConnIds}
           connRefreshEpoch={connRefreshEpoch}
           width={sidebarWidth}
           savedScripts={savedScripts}
@@ -1898,6 +1915,7 @@ export const App: React.FC = () => {
                       tabId={tab.id}
                       conn={tabConn}
                       tree={trees[tabConn.id]}
+                      isRefreshing={refreshingConnIds.has(tabConn.id)}
                       onMetricsChange={updateTabMetrics}
                       onOpenDatabase={(database) => {
                         if (tabConn.driver === 'redis') {

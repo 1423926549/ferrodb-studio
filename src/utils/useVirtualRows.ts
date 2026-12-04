@@ -28,12 +28,24 @@ export function useVirtualRows({
   overscan = 15,
   enabledThreshold = 60,
 }: UseVirtualRowsOptions): VirtualRowsRange {
+  const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
 
+  // Sync ref.current into state so conditionally mounted / remounted scroll containers attach properly
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
+    const nextEl = scrollRef.current;
+    if (nextEl !== scrollEl) {
+      setScrollEl(nextEl);
+    }
+  });
+
+  useEffect(() => {
+    const el = scrollEl;
+    if (!el) {
+      setScrollTop(0);
+      return;
+    }
 
     let rafId: number | null = null;
     const syncScroll = () => {
@@ -63,7 +75,7 @@ export function useVirtualRows({
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
     };
-  }, [scrollRef]);
+  }, [scrollEl]);
 
   const scrollToIndex = useCallback(
     (index: number, behavior: ScrollBehavior = 'smooth') => {
