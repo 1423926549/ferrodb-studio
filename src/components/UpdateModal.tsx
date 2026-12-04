@@ -5,7 +5,7 @@ import { check, type Update } from '@tauri-apps/plugin-updater';
 import { ArrowUpCircle, Check, CheckCircle2, Copy, Download, RefreshCw, X } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 
-const RELEASES_PAGE_URL = 'https://github.com/1423926549/ferrodb-studio/releases';
+const RELEASES_PAGE_URL = 'http://8.136.147.17/ferrodb/';
 const CHECK_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const MAX_DOWNLOAD_ATTEMPTS = 3;
@@ -195,9 +195,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   if (!open) return null;
 
-  const manualReleaseUrl = update
-    ? `${RELEASES_PAGE_URL}/tag/v${update.version}`
-    : RELEASES_PAGE_URL;
+  const manualReleaseUrl = RELEASES_PAGE_URL;
 
   const handleCopyDownloadLink = async () => {
     const ok = await copyTextToClipboard(manualReleaseUrl);
@@ -274,7 +272,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         >
           <div className="flex items-center gap-2 font-bold text-sm">
             <ArrowUpCircle size={17} style={{ color: 'var(--accent)' }} />
-            <span>应用在线更新 · GitHub Releases</span>
+            <span>应用在线更新</span>
           </div>
           <button
             type="button"
@@ -297,7 +295,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           {status === 'checking' && (
             <div className="flex items-center gap-2.5 py-4 justify-center" style={{ color: 'var(--text-secondary)' }}>
               <RefreshCw size={15} className="animate-spin" style={{ color: 'var(--accent)' }} />
-              <span>正在从 GitHub Releases 检查最新版本...</span>
+              <span>正在检查最新版本...</span>
             </div>
           )}
 
@@ -313,7 +311,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <div className="font-semibold">检查或安装更新失败</div>
               <div className="font-mono text-[11px] break-all opacity-90">{errorMsg}</div>
               <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                常见原因：访问 GitHub 下载通道（release-assets.githubusercontent.com）时代理或网络瞬时中断/超时。可点击下方「{update ? '重试下载' : '重新检查'}」，或复制链接用浏览器手动下载安装包覆盖安装。
+                可点击下方「{update ? '重试下载' : '重新检查'}」，或复制国内高速下载页链接（<span className="font-mono">{RELEASES_PAGE_URL}</span>）用浏览器直接下载安装包覆盖安装。
               </div>
             </div>
           )}

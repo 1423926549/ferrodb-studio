@@ -58,3 +58,42 @@ jobs:
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
+
+      - name: Sync release to domestic mirror
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+          MIRROR_BASE_URL: ${{ secrets.MIRROR_BASE_URL }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:DEPLOY_SSH_KEY) -or [string]::IsNullOrWhiteSpace($env:DEPLOY_HOST)) {
+            Write-Host "Domestic mirror secrets not configured; skipping mirror sync."
+            exit 0
+          }
+          $pkg = Get-Content -Path "package.json" -Raw | ConvertFrom-Json
+          $tag = "v$($pkg.version)"
+          $stageDir = Join-Path $env:RUNNER_TEMP "mirror-stage"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          gh release download $tag --dir $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download release assets for $tag" }
+
+          $keyPath = Join-Path $env:RUNNER_TEMP "ferrodb_deploy_key"
+          try {
+            $normalizedKey = $env:DEPLOY_SSH_KEY.Replace("`r`n", "`n")
+            if (-not $normalizedKey.EndsWith("`n")) { $normalizedKey += "`n" }
+            [System.IO.File]::WriteAllText($keyPath, $normalizedKey, [System.Text.UTF8Encoding]::new($false))
+            icacls $keyPath /inheritance:r | Out-Null
+            icacls $keyPath /grant:r "$($env:USERNAME):(R)" | Out-Null
+
+            node scripts/publish-mirror.mjs --dir $stageDir --key $keyPath
+            if ($LASTEXITCODE -ne 0) { throw "publish-mirror.mjs failed" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
+          }

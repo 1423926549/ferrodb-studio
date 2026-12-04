@@ -52,7 +52,9 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMxQTY5OTU4RkI2OThFMDEKUldRQmptbjdXSm1td2UzSU01UGJveG1DOWR0d3JpR01IR2VYRytwMUtVUGZLZjdpT2U4blNRY3EK",
+      "dangerousInsecureTransportProtocol": true,
       "endpoints": [
+        "http://8.136.147.17/ferrodb/latest.json",
         "https://github.com/1423926549/ferrodb-studio/releases/latest/download/latest.json"
       ],
       "windows": {
