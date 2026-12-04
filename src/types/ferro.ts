@@ -318,3 +318,17 @@ export interface CapsuleMetrics {
   pendingCount: number;
   onPreviewPending?: () => void;
 }
+
+export interface CopiedTableRef {
+  conn: ConnectionConfig;
+  database: string;
+  tableName: string;
+  rowEstimate?: number | null;
+}
+
+export interface CopyTableResult {
+  targetTable: string;
+  rowsCopied: number;
+  executionMs: number;
+  message: string;
+}

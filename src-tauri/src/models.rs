@@ -510,6 +510,29 @@ pub struct ImportResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CopyTableRequest {
+    pub source_connection_id: String,
+    pub source_database: Option<String>,
+    pub source_table: String,
+    pub target_connection_id: String,
+    pub target_database: Option<String>,
+    pub target_table: String,
+    pub include_data: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyTableResult {
+    pub target_table: String,
+    pub rows_copied: u64,
+    pub execution_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MongoFindRequest {
     pub connection_id: String,
     pub database: String,

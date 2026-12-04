@@ -6,6 +6,7 @@ import type {
   ColumnDef,
   ConnectionConfig,
   ConnectionInput,
+  CopyTableResult,
   CsvDelimiter,
   CsvExportNullMode,
   CsvNullMode,
@@ -258,10 +259,22 @@ export const api = {
     sheetName?: string;
     taskId?: string;
   }) => invoke<ImportResult>('import_data', { req }),
+
+  copyTable: (req: {
+    sourceConnectionId: string;
+    sourceDatabase?: string;
+    sourceTable: string;
+    targetConnectionId: string;
+    targetDatabase?: string;
+    targetTable: string;
+    includeData: boolean;
+    taskId?: string;
+  }) => invoke<CopyTableResult>('copy_table', { req }),
   cancelTransfer: (taskId: string) => invoke<boolean>('cancel_transfer', { taskId }),
   readTextFile: (path: string) => invoke<string>('read_text_file', { path }),
   writeTextFile: (path: string, content: string) =>
     invoke<void>('write_text_file', { path, content }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
 
   pickOpenFile: async (title: string, filters?: { name: string; extensions: string[] }[]) => {
     const selected = await open({

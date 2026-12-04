@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Braces,
   CalendarClock,
+  ClipboardPaste,
   Code2,
+  Copy,
   Database,
   Download,
   Edit3,
@@ -24,6 +26,7 @@ import {
 import type {
   CapsuleMetrics,
   ConnectionConfig,
+  CopiedTableRef,
   DatabaseNode,
   DbObjectKind,
   OverviewKindFilter,
@@ -44,6 +47,7 @@ interface DatabaseOverviewViewProps {
   dbNode?: DatabaseNode;
   isLoadingTables?: boolean;
   initialKindFilter?: OverviewKindFilter;
+  copiedTable?: CopiedTableRef | null;
   onMetricsChange: (tabId: string, metrics: CapsuleMetrics) => void;
   onEnsureTablesLoaded: () => void;
   onRefreshTables: () => void;
@@ -52,6 +56,8 @@ interface DatabaseOverviewViewProps {
   onOpenObjectDefinition: (objectKind: DbObjectKind, objectName: string) => void;
   onNewObject: (objectKind: 'procedure' | 'function' | 'trigger' | 'event') => void;
   onRenameTable: (tableName: string) => void;
+  onCopyTable?: (tableName: string, rowEstimate?: number | null) => void;
+  onPasteTable?: () => void;
   onNewTable: () => void;
   onDropTable: (
     tableName: string,
@@ -98,6 +104,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   dbNode,
   isLoadingTables = false,
   initialKindFilter,
+  copiedTable,
   onMetricsChange,
   onEnsureTablesLoaded,
   onRefreshTables,
@@ -106,6 +113,8 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   onOpenObjectDefinition,
   onNewObject,
   onRenameTable,
+  onCopyTable,
+  onPasteTable,
   onNewTable,
   onDropTable,
   onNewQuery,
@@ -142,7 +151,7 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
   const tables = useMemo<TableObject[]>(() => dbNode?.tables ?? [], [dbNode?.tables]);
 
   useEffect(() => {
-    if (!isActive || !selectedTable) return;
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || document.querySelector('.fixed.inset-0.z-50')) return;
       const target = e.target as HTMLElement | null;
@@ -157,8 +166,35 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
       ) {
         return;
       }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && !e.shiftKey && !e.altKey && key === 'v' && !isMongo && copiedTable && onPasteTable) {
+        e.preventDefault();
+        onPasteTable();
+        return;
+      }
+
+      if (!selectedTable) return;
       const picked = tables.find((t) => t.name === selectedTable);
       const pickedKind = normalizeObjectKind(picked?.kind ?? 'table');
+
+      if (
+        mod &&
+        !e.shiftKey &&
+        !e.altKey &&
+        key === 'c' &&
+        !isMongo &&
+        pickedKind === 'table' &&
+        onCopyTable
+      ) {
+        const textSel = window.getSelection()?.toString();
+        if (textSel && textSel.length > 0) return;
+        e.preventDefault();
+        onCopyTable(selectedTable, picked?.rowEstimate);
+        return;
+      }
+
       if (e.key === 'Enter') {
         e.preventDefault();
         if (pickedKind === 'table' || pickedKind === 'view') {
@@ -173,7 +209,18 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isActive, selectedTable, tables, onOpenTableData, onOpenObjectDefinition, onRenameTable]);
+  }, [
+    isActive,
+    isMongo,
+    selectedTable,
+    tables,
+    copiedTable,
+    onOpenTableData,
+    onOpenObjectDefinition,
+    onRenameTable,
+    onCopyTable,
+    onPasteTable,
+  ]);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -343,6 +390,17 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
               <span>结构对比</span>
             </button>
           )}
+          {!isMongo && copiedTable && onPasteTable && (
+            <button
+              type="button"
+              onClick={onPasteTable}
+              className="btn-ferro btn-ferro-accent"
+              title={`粘贴表「${copiedTable.tableName}」到当前数据库 (Ctrl+V)`}
+            >
+              <ClipboardPaste size={13} />
+              <span>粘贴表 ({copiedTable.tableName})</span>
+            </button>
+          )}
           {!isMongo && (
             <button type="button" onClick={onOpenImport} className="btn-ferro">
               <Upload size={13} />
@@ -487,15 +545,28 @@ export const DatabaseOverviewView: React.FC<DatabaseOverviewViewProps> = ({
                                   <span>结构</span>
                                 </button>
                                 {kind === 'table' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onRenameTable(tbl.name)}
-                                    className="btn-ferro py-1 px-2 text-[11px] shrink-0"
-                                    title="重命名表"
-                                  >
-                                    <Edit3 size={11} />
-                                    <span>重命名</span>
-                                  </button>
+                                  <>
+                                    {onCopyTable && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onCopyTable(tbl.name, tbl.rowEstimate)}
+                                        className="btn-ferro py-1 px-2 text-[11px] shrink-0"
+                                        title="复制表 (Ctrl+C)"
+                                      >
+                                        <Copy size={11} />
+                                        <span>复制</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => onRenameTable(tbl.name)}
+                                      className="btn-ferro py-1 px-2 text-[11px] shrink-0"
+                                      title="重命名表"
+                                    >
+                                      <Edit3 size={11} />
+                                      <span>重命名</span>
+                                    </button>
+                                  </>
                                 )}
                                 <button
                                   type="button"

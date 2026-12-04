@@ -18,6 +18,7 @@ import { DataGridView } from './components/DataGridView';
 import { DatabaseOverviewView } from './components/DatabaseOverviewView';
 import { ErDiagramView } from './components/ErDiagramView';
 import { ExecutionCapsule } from './components/ExecutionCapsule';
+import { FeedbackModal } from './components/FeedbackModal';
 import { ImportExportModal } from './components/ImportExportModal';
 import {
   NotificationBellButton,
@@ -26,6 +27,7 @@ import {
 } from './components/NotificationCenter';
 import { RedisBrowserView } from './components/RedisBrowserView';
 import { MongoBrowserView } from './components/MongoBrowserView';
+import { PasteTableModal } from './components/PasteTableModal';
 import { RenameTableModal } from './components/RenameTableModal';
 import { SchemaDiffView } from './components/SchemaDiffView';
 import { SidebarIsland } from './components/SidebarIsland';
@@ -43,6 +45,7 @@ import {
 import type {
   CapsuleMetrics,
   ConnectionConfig,
+  CopiedTableRef,
   DbObjectKind,
   ExportResultSnapshot,
   ObjectTree,
@@ -120,7 +123,13 @@ export const App: React.FC = () => {
     database?: string;
     tableName: string;
   } | null>(null);
+  const [copiedTable, setCopiedTable] = useState<CopiedTableRef | null>(null);
+  const [pasteTableTarget, setPasteTableTarget] = useState<{
+    conn: ConnectionConfig;
+    database: string;
+  } | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [transferState, setTransferState] = useState<{
@@ -986,6 +995,44 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleCopyTable = useCallback(
+    (
+      conn: ConnectionConfig,
+      database: string,
+      tableName: string,
+      rowEstimate?: number | null,
+    ) => {
+      if (conn.driver === 'redis' || conn.driver === 'mongodb') {
+        notify('当前仅支持关系型数据表的复制与粘贴', true);
+        return;
+      }
+      setCopiedTable({ conn, database, tableName, rowEstimate });
+      notify(`已复制表「${tableName}」，可在目标数据库右键或按 Ctrl+V 粘贴`);
+    },
+    [notify],
+  );
+
+  const handleRequestPasteTable = useCallback(
+    (targetConn: ConnectionConfig, targetDatabase: string) => {
+      if (!copiedTable) {
+        notify('剪贴板中没有已复制的数据表', true);
+        return;
+      }
+      if (targetConn.driver === 'redis' || targetConn.driver === 'mongodb') {
+        notify('目标连接不是关系型 SQL 数据库，无法粘贴数据表', true);
+        return;
+      }
+      const dbNode = treesRef.current[targetConn.id]?.databases.find(
+        (d) => d.name === targetDatabase,
+      );
+      if (dbNode?.tablesLoaded === false) {
+        void handleLoadDatabaseTables(targetConn.id, targetDatabase);
+      }
+      setPasteTableTarget({ conn: targetConn, database: targetDatabase });
+    },
+    [copiedTable, handleLoadDatabaseTables, notify],
+  );
+
   const openSqlTab = useCallback(
     (
       conn: ConnectionConfig | null,
@@ -1380,6 +1427,12 @@ export const App: React.FC = () => {
         group: '应用',
         action: () => setUpdateModalOpen(true),
       },
+      {
+        id: 'open-feedback',
+        label: '意见反馈 / 提交问题 (GitHub Issues)',
+        group: '应用',
+        action: () => setFeedbackModalOpen(true),
+      },
       ...(activeConn &&
       connectedIds.has(activeConn.id) &&
       (activeConn.driver === 'mysql' ||
@@ -1543,6 +1596,7 @@ export const App: React.FC = () => {
         onChangePolarity={handleChangePolarity}
         onNewQuery={() => openSqlTab(activeConn)}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
+        onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
         onOpenCommandPalette={() => setCmdOpen(true)}
         onOpenNewConnection={() => {
           setEditingConn(null);
@@ -1661,6 +1715,9 @@ export const App: React.FC = () => {
           onRenameTable={(conn, database, tableName) =>
             setRenameTableTarget({ conn, database, tableName })
           }
+          copiedTable={copiedTable}
+          onCopyTable={handleCopyTable}
+          onPasteTable={handleRequestPasteTable}
           onNewTable={(conn, database) => {
             setActiveConnId(conn.id);
             if (conn.driver === 'mongodb') {
@@ -1960,6 +2017,7 @@ export const App: React.FC = () => {
                       dbNode={trees[tabConn.id]?.databases.find((d) => d.name === tab.database)}
                       isLoadingTables={loadingDbKeys.has(`${tabConn.id}:${tab.database}`)}
                       initialKindFilter={tab.overviewKindFilter}
+                      copiedTable={copiedTable}
                       onMetricsChange={updateTabMetrics}
                       onEnsureTablesLoaded={() =>
                         void handleLoadDatabaseTables(tabConn.id, tab.database!)
@@ -2019,6 +2077,10 @@ export const App: React.FC = () => {
                           tableName,
                         })
                       }
+                      onCopyTable={(tableName, rowEstimate) =>
+                        handleCopyTable(tabConn, tab.database!, tableName, rowEstimate)
+                      }
+                      onPasteTable={() => handleRequestPasteTable(tabConn, tab.database!)}
                       onNewTable={() => {
                         if (tabConn.driver === 'mongodb') {
                           setNewCollectionName('');
@@ -2377,11 +2439,42 @@ export const App: React.FC = () => {
         }}
       />
 
+      <PasteTableModal
+        open={pasteTableTarget !== null}
+        source={copiedTable}
+        targetConn={pasteTableTarget?.conn ?? null}
+        targetDatabase={pasteTableTarget?.database}
+        existingTableNames={
+          pasteTableTarget
+            ? (trees[pasteTableTarget.conn.id]?.databases
+                .find((d) => d.name === pasteTableTarget.database)
+                ?.tables.filter((t) => !t.kind || t.kind === 'table' || t.kind === 'view')
+                .map((t) => t.name) ?? [])
+            : []
+        }
+        onClose={() => setPasteTableTarget(null)}
+        onNotify={notify}
+        onCopied={async (targetConn, targetDatabase) => {
+          if (targetDatabase) {
+            await handleLoadDatabaseTables(targetConn.id, targetDatabase, true);
+          } else {
+            await handleRefreshTree(targetConn.id);
+          }
+        }}
+      />
+
       <UpdateModal
         open={updateModalOpen}
         initialUpdate={availableUpdate}
         onClose={() => setUpdateModalOpen(false)}
         onUpdateFound={setAvailableUpdate}
+      />
+
+      <FeedbackModal
+        open={feedbackModalOpen}
+        activeDriver={activeConn?.driver ?? null}
+        onClose={() => setFeedbackModalOpen(false)}
+        onNotify={notify}
       />
 
       {/* Global Notification Toasts & History Center (above all modals) */}

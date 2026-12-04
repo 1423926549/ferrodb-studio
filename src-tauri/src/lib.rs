@@ -194,9 +194,11 @@ pub fn run() {
             commands::export_result_set,
             commands::preview_csv_import,
             commands::import_data,
+            commands::copy_table,
             commands::cancel_transfer,
             commands::read_text_file,
             commands::write_text_file,
+            commands::open_external_url,
             set_window_theme,
         ])
         .run(tauri::generate_context!())

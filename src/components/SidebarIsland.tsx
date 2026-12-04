@@ -5,8 +5,10 @@ import {
   CalendarClock,
   ChevronDown,
   ChevronRight,
+  ClipboardPaste,
   Code2,
   Columns3,
+  Copy,
   Database,
   Download,
   Edit3,
@@ -32,6 +34,7 @@ import {
 } from 'lucide-react';
 import type {
   ConnectionConfig,
+  CopiedTableRef,
   DbObjectKind,
   ObjectTree,
   OverviewKindFilter,
@@ -77,6 +80,14 @@ interface SidebarIslandProps {
   onOpenTableData: (conn: ConnectionConfig, database: string, tableName: string) => void;
   onOpenTableDesigner: (conn: ConnectionConfig, database: string, tableName: string) => void;
   onRenameTable: (conn: ConnectionConfig, database: string, tableName: string) => void;
+  copiedTable?: CopiedTableRef | null;
+  onCopyTable?: (
+    conn: ConnectionConfig,
+    database: string,
+    tableName: string,
+    rowEstimate?: number | null,
+  ) => void;
+  onPasteTable?: (conn: ConnectionConfig, database: string) => void;
   onNewTable: (conn: ConnectionConfig, database: string) => void;
   onOpenObjectDefinition: (
     conn: ConnectionConfig,
@@ -171,6 +182,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   onOpenTableData,
   onOpenTableDesigner,
   onRenameTable,
+  copiedTable,
+  onCopyTable,
+  onPasteTable,
   onNewTable,
   onOpenObjectDefinition,
   onCallProcedure,
@@ -201,6 +215,14 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
   const [loadingTableKeys, setLoadingTableKeys] = useState<Set<string>>(new Set());
   const [tableSchemaErrors, setTableSchemaErrors] = useState<Record<string, string>>({});
   const [selectedTreeTable, setSelectedTreeTable] = useState<string | null>(null);
+  const focusedNodeRef = useRef<{
+    kind: 'table' | 'database' | 'folder';
+    conn: ConnectionConfig;
+    database: string;
+    tableName?: string;
+    tableKind?: DbObjectKind;
+    rowEstimate?: number | null;
+  } | null>(null);
   const [scriptsExpanded, setScriptsExpanded] = useState<boolean>(initialExpand.scriptsExpanded);
   const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
   const [editingScriptName, setEditingScriptName] = useState('');
@@ -596,10 +618,20 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
               },
             ]
           : []),
+        ...(copiedTable && onPasteTable
+          ? [
+              {
+                label: `粘贴表 (${copiedTable.tableName})`,
+                icon: <ClipboardPaste size={13} />,
+                dividerBefore: true,
+                onClick: () => onPasteTable(t.conn, t.database),
+              },
+            ]
+          : []),
         {
           label: '导入数据 (CSV / Excel / SQL)',
           icon: <Upload size={13} />,
-          dividerBefore: true,
+          dividerBefore: !(copiedTable && onPasteTable),
           onClick: () => onImportData(t.conn, t.database),
         },
         {
@@ -687,6 +719,13 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           icon: <Plus size={13} />,
           onClick: () => onNewTable(t.conn, t.database),
         });
+        if (copiedTable && onPasteTable) {
+          items.push({
+            label: `粘贴表 (${copiedTable.tableName})`,
+            icon: <ClipboardPaste size={13} />,
+            onClick: () => onPasteTable(t.conn, t.database),
+          });
+        }
       } else if (
         (t.folderKind === 'procedure' ||
           t.folderKind === 'function' ||
@@ -867,6 +906,30 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
       },
       ...(t.tableKind === 'table'
         ? [
+            ...(onCopyTable
+              ? [
+                  {
+                    label: '复制表',
+                    icon: <Copy size={13} />,
+                    onClick: () => {
+                      const est =
+                        trees[t.conn.id]?.databases
+                          .find((d) => d.name === t.database)
+                          ?.tables.find((x) => x.name === t.tableName)?.rowEstimate ?? null;
+                      onCopyTable(t.conn, t.database, t.tableName, est);
+                    },
+                  },
+                ]
+              : []),
+            ...(copiedTable && onPasteTable
+              ? [
+                  {
+                    label: `粘贴表到此库 (${copiedTable.tableName})`,
+                    icon: <ClipboardPaste size={13} />,
+                    onClick: () => onPasteTable(t.conn, t.database),
+                  },
+                ]
+              : []),
             {
               label: '重命名表',
               icon: <Edit3 size={13} />,
@@ -948,6 +1011,9 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
     onOpenTableData,
     onOpenTableDesigner,
     onRenameTable,
+    copiedTable,
+    onCopyTable,
+    onPasteTable,
     onOpenSavedScript,
     onDeleteSavedScript,
     onNotify,
@@ -1034,6 +1100,16 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
           }
           onClick={() => {
             setSelectedTreeTable(tableKey);
+            if (!isMongo) {
+              focusedNodeRef.current = {
+                kind: 'table',
+                conn,
+                database: dbName,
+                tableName: tbl.name,
+                tableKind: objKind,
+                rowEstimate: tbl.rowEstimate ?? null,
+              };
+            }
             if (isMongo) {
               onOpenTableData(conn, dbName, tbl.name);
             }
@@ -1337,8 +1413,45 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
 
   return (
     <aside
-      className="island-card shrink-0 flex flex-col min-h-0 overflow-hidden"
+      tabIndex={-1}
+      className="island-card shrink-0 flex flex-col min-h-0 overflow-hidden outline-none"
       style={{ width: `${width}px` }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (document.querySelector('.fixed.inset-0.z-50')) return;
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        const mod = e.ctrlKey || e.metaKey;
+        if (!mod || e.shiftKey || e.altKey) return;
+        const key = e.key.toLowerCase();
+        const node = focusedNodeRef.current;
+        if (!node) return;
+        if (key === 'c') {
+          if (window.getSelection()?.toString()) return;
+          if (
+            node.kind === 'table' &&
+            node.tableKind === 'table' &&
+            node.tableName &&
+            onCopyTable
+          ) {
+            e.preventDefault();
+            onCopyTable(node.conn, node.database, node.tableName, node.rowEstimate ?? null);
+          }
+        } else if (key === 'v') {
+          if (copiedTable && onPasteTable) {
+            e.preventDefault();
+            onPasteTable(node.conn, node.database);
+          }
+        }
+      }}
     >
       <div className="p-3 border-b space-y-2.5" style={{ borderColor: 'var(--border-color)' }}>
         <div className="flex items-center justify-between gap-2">
@@ -1636,7 +1749,16 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                                     : 'transparent',
                               }}
                               title={`点击打开 ${db.name} 数据表概览`}
-                              onClick={() => onOpenDatabaseOverview(conn, db.name, 'all')}
+                              onClick={() => {
+                                if (conn.driver !== 'mongodb' && conn.driver !== 'redis') {
+                                  focusedNodeRef.current = {
+                                    kind: 'database',
+                                    conn,
+                                    database: db.name,
+                                  };
+                                }
+                                onOpenDatabaseOverview(conn, db.name, 'all');
+                              }}
                               onContextMenu={(e) =>
                                 openContextMenu(e, { kind: 'database', conn, database: db.name })
                               }
@@ -1710,13 +1832,20 @@ export const SidebarIsland: React.FC<SidebarIslandProps> = ({
                                               : 'transparent',
                                           }}
                                           title={`点击查看 ${db.name} 的全部${folder.label}`}
-                                          onClick={() =>
+                                          onClick={() => {
+                                            if (conn.driver !== 'mongodb' && conn.driver !== 'redis') {
+                                              focusedNodeRef.current = {
+                                                kind: 'folder',
+                                                conn,
+                                                database: db.name,
+                                              };
+                                            }
                                             onOpenDatabaseOverview(
                                               conn,
                                               db.name,
                                               folder.folderKind,
-                                            )
-                                          }
+                                            );
+                                          }}
                                           onContextMenu={(e) =>
                                             openContextMenu(e, {
                                               kind: 'folder',

@@ -1,9 +1,11 @@
-use crate::ddl::{generate_create_table_sql, quote_ident, quote_table_name};
-use crate::drivers::{format_sql_literal, split_sql_statements, RowStreamSink, SqlDatabaseDriver};
+use crate::ddl::{generate_create_table_sql, generate_create_table_sql_ext, quote_ident, quote_table_name};
+use crate::drivers::{
+    format_sql_literal, split_sql_statements, QueryCancelContext, RowStreamSink, SqlDatabaseDriver,
+};
 use crate::models::{
-    ColumnDef, CsvPreviewRequest, CsvPreviewResult, DbDriver, ExportRequest, ExportResult,
-    ExportResultSetRequest, ImportRequest, ImportResult, QueryColumnMeta, TransferFormat,
-    TransferProgressEvent,
+    ColumnDef, CopyTableRequest, CopyTableResult, CsvPreviewRequest, CsvPreviewResult, DbDriver,
+    ExportRequest, ExportResult, ExportResultSetRequest, ForeignKeyDef, ImportRequest,
+    ImportResult, IndexDef, QueryColumnMeta, TransferFormat, TransferProgressEvent,
 };
 use anyhow::{Context, Result};
 use calamine::{open_workbook_auto, Data as XlsxData, Reader as XlsxReader};
@@ -2711,6 +2713,421 @@ pub async fn run_import_with_progress(
     }
 
     res
+}
+
+fn sanitize_constraint_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "tbl".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn rewrite_index_name(target_table: &str, orig_name: &str, seq: usize) -> String {
+    let t_part = sanitize_constraint_part(target_table);
+    let o_part = sanitize_constraint_part(orig_name);
+    let candidate = format!("idx_{t_part}_{o_part}");
+    if candidate.len() <= 58 {
+        candidate
+    } else {
+        let suffix = format!("_{seq}");
+        let keep = 58usize.saturating_sub(suffix.len());
+        format!("{}{}", &candidate[..keep], suffix)
+    }
+}
+
+struct CopyBatchSink {
+    batch_size: usize,
+    buf: Vec<Vec<Value>>,
+    tx: tokio::sync::mpsc::Sender<Vec<Vec<Value>>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl CopyBatchSink {
+    fn flush_buf(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(self.batch_size));
+        let is_multi_thread = tokio::runtime::Handle::try_current()
+            .map(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread))
+            .unwrap_or(false);
+
+        if is_multi_thread {
+            tokio::task::block_in_place(|| self.tx.blocking_send(chunk))
+                .map_err(|_| anyhow::anyhow!("目标写入通道已关闭"))?;
+            return Ok(());
+        }
+
+        let mut pending = Some(chunk);
+        loop {
+            if self
+                .cancel
+                .as_deref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
+                anyhow::bail!("已取消复制表");
+            }
+            let item = pending.take().unwrap();
+            match self.tx.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                    pending = Some(back);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    anyhow::bail!("目标写入通道已关闭");
+                }
+            }
+        }
+    }
+}
+
+impl RowStreamSink for CopyBatchSink {
+    fn on_columns(&mut self, _columns: Vec<QueryColumnMeta>) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_row(&mut self, row: Vec<Value>) -> Result<()> {
+        if self
+            .cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            anyhow::bail!("已取消复制表");
+        }
+        self.buf.push(row);
+        if self.buf.len() >= self.batch_size {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn run_copy_table_with_progress(
+    source_drv: Arc<dyn SqlDatabaseDriver>,
+    target_drv: Arc<dyn SqlDatabaseDriver>,
+    req: &CopyTableRequest,
+    same_connection: bool,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    cancel_ctx: Option<QueryCancelContext>,
+    progress_cb: Option<ProgressCallback>,
+) -> Result<CopyTableResult> {
+    let start = Instant::now();
+    let task_id = req
+        .task_id
+        .clone()
+        .unwrap_or_else(|| "copy_table".to_string());
+    let source_driver = source_drv.driver_kind();
+    let target_driver = target_drv.driver_kind();
+
+    let src_table = req.source_table.trim();
+    let dst_table = req.target_table.trim();
+    if src_table.is_empty() {
+        anyhow::bail!("源表名称不能为空");
+    }
+    if dst_table.is_empty() {
+        anyhow::bail!("目标表名称不能为空");
+    }
+
+    let target_db_check = req
+        .target_database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(if target_driver == DbDriver::Sqlite {
+            Some("main")
+        } else {
+            None
+        });
+    if let Some(db_name) = target_db_check {
+        if let Ok(existing_objs) = target_drv.list_database_tables(db_name).await {
+            let exists = existing_objs.iter().any(|obj| {
+                (obj.kind.eq_ignore_ascii_case("table") || obj.kind.eq_ignore_ascii_case("view"))
+                    && obj.name.eq_ignore_ascii_case(dst_table)
+            });
+            if exists {
+                anyhow::bail!("目标表 \"{dst_table}\" 已存在，请更换表名后再粘贴");
+            }
+        }
+    }
+
+    emit_progress(
+        progress_cb.as_ref(),
+        &task_id,
+        "copy_table",
+        "creating",
+        0,
+        None,
+        None,
+        None,
+        start.elapsed().as_millis() as u64,
+        format!("正在读取源表 {src_table} 结构并创建目标表 {dst_table}..."),
+    );
+
+    let schema = source_drv
+        .get_table_schema(req.source_database.as_deref(), src_table)
+        .await
+        .with_context(|| format!("读取源表 \"{src_table}\" 结构失败"))?;
+
+    if schema.columns.is_empty() {
+        anyhow::bail!("源表 \"{src_table}\" 没有可复制的列定义");
+    }
+
+    let q_dst = quote_table_name(target_driver, req.target_database.as_deref(), dst_table);
+    let q_dst_local = quote_table_name(target_driver, None, dst_table);
+
+    if same_connection && source_driver == DbDriver::Mysql && target_driver == DbDriver::Mysql {
+        let q_src = quote_table_name(DbDriver::Mysql, req.source_database.as_deref(), src_table);
+        let like_ddl = format!("CREATE TABLE {q_dst} LIKE {q_src};");
+        target_drv
+            .apply_ddl(req.target_database.as_deref(), &like_ddl)
+            .await
+            .with_context(|| format!("创建目标表 \"{dst_table}\" 失败"))?;
+    } else {
+        let rewritten_indexes: Vec<IndexDef> = schema
+            .indexes
+            .iter()
+            .enumerate()
+            .map(|(idx, i)| IndexDef {
+                name: rewrite_index_name(dst_table, &i.name, idx + 1),
+                columns: i.columns.clone(),
+                is_unique: i.is_unique,
+                method: i.method.clone(),
+            })
+            .collect();
+
+        let same_db_context = same_connection
+            && source_driver == target_driver
+            && req.source_database == req.target_database;
+        let rewritten_fks: Vec<ForeignKeyDef> = if same_db_context {
+            schema
+                .foreign_keys
+                .iter()
+                .enumerate()
+                .map(|(idx, fk)| ForeignKeyDef {
+                    name: format!("fk_{}", rewrite_index_name(dst_table, &fk.name, idx + 1)),
+                    columns: fk.columns.clone(),
+                    ref_table: fk.ref_table.clone(),
+                    ref_columns: fk.ref_columns.clone(),
+                    on_delete: fk.on_delete.clone(),
+                    on_update: fk.on_update.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let create_ddl = generate_create_table_sql_ext(
+            target_driver,
+            dst_table,
+            &schema.columns,
+            &rewritten_indexes,
+            &rewritten_fks,
+            schema.table_comment.as_deref(),
+        );
+        target_drv
+            .apply_ddl(req.target_database.as_deref(), &create_ddl)
+            .await
+            .with_context(|| format!("创建目标表 \"{dst_table}\" 失败"))?;
+    }
+
+    let mut rows_copied: u64 = 0;
+
+    if req.include_data {
+        if cancel_flag
+            .as_deref()
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            anyhow::bail!("已取消复制表（目标表结构已创建）");
+        }
+
+        let estimated_rows = source_drv
+            .estimate_table_rows(req.source_database.as_deref(), src_table)
+            .await;
+
+        if same_connection && source_driver == target_driver {
+            emit_progress(
+                progress_cb.as_ref(),
+                &task_id,
+                "copy_table",
+                "copying",
+                0,
+                estimated_rows,
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+                "正在数据库服务端快速复制表数据...",
+            );
+
+            let q_src = quote_table_name(source_driver, req.source_database.as_deref(), src_table);
+            let col_names_joined: String = schema
+                .columns
+                .iter()
+                .map(|c| quote_ident(target_driver, &c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let copy_sql = if target_driver == DbDriver::Mysql {
+                format!("INSERT INTO {q_dst} SELECT * FROM {q_src};")
+            } else if target_driver == DbDriver::Mssql
+                && schema.columns.iter().any(|c| c.auto_increment)
+            {
+                format!(
+                    "SET IDENTITY_INSERT {q_dst} ON;\nINSERT INTO {q_dst} ({col_names_joined}) SELECT {col_names_joined} FROM {q_src};\nSET IDENTITY_INSERT {q_dst} OFF;"
+                )
+            } else {
+                format!(
+                    "INSERT INTO {q_dst} ({col_names_joined}) SELECT {col_names_joined} FROM {q_src};"
+                )
+            };
+
+            let qr = target_drv
+                .execute_sql_cancellable(req.target_database.as_deref(), &copy_sql, cancel_ctx)
+                .await
+                .with_context(|| format!("服务端复制表数据到 \"{dst_table}\" 失败"))?;
+            rows_copied = qr.affected_rows;
+        } else {
+            let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+            let select_cols: String = col_names
+                .iter()
+                .map(|c| quote_ident(source_driver, c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let q_src = quote_table_name(source_driver, req.source_database.as_deref(), src_table);
+            let select_sql = format!("SELECT {select_cols} FROM {q_src}");
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Vec<Value>>>(4);
+            let src_drv_cloned = source_drv.clone();
+            let src_db_owned = req.source_database.clone();
+            let cancel_for_producer = cancel_flag.clone();
+
+            let producer_handle = tokio::spawn(async move {
+                let mut sink = CopyBatchSink {
+                    batch_size: IMPORT_BATCH_SIZE,
+                    buf: Vec::with_capacity(IMPORT_BATCH_SIZE),
+                    tx,
+                    cancel: cancel_for_producer.clone(),
+                };
+                src_drv_cloned
+                    .stream_query(
+                        src_db_owned.as_deref(),
+                        &select_sql,
+                        cancel_for_producer,
+                        &mut sink,
+                    )
+                    .await?;
+                sink.flush_buf()?;
+                Ok::<(), anyhow::Error>(())
+            });
+
+            let has_mssql_identity =
+                target_driver == DbDriver::Mssql && schema.columns.iter().any(|c| c.auto_increment);
+            let mut last_emit = Instant::now();
+
+            emit_progress(
+                progress_cb.as_ref(),
+                &task_id,
+                "copy_table",
+                "copying",
+                0,
+                estimated_rows,
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+                "正在跨库流式复制表数据...",
+            );
+
+            while let Some(batch) = rx.recv().await {
+                if cancel_flag
+                    .as_deref()
+                    .map(|f| f.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    drop(rx);
+                    let _ = producer_handle.await;
+                    anyhow::bail!("已取消复制表（已复制 {rows_copied} 行）");
+                }
+                let batch_len = batch.len() as u64;
+                let mut stmts = build_batched_insert_statements(
+                    target_driver,
+                    req.target_database.as_deref(),
+                    dst_table,
+                    &col_names,
+                    &batch,
+                    false,
+                    200,
+                );
+                if has_mssql_identity && !stmts.is_empty() {
+                    let mut wrapped = Vec::with_capacity(stmts.len() + 2);
+                    wrapped.push(format!("SET IDENTITY_INSERT {q_dst_local} ON"));
+                    wrapped.append(&mut stmts);
+                    wrapped.push(format!("SET IDENTITY_INSERT {q_dst_local} OFF"));
+                    stmts = wrapped;
+                }
+                target_drv
+                    .execute_batch_in_tx(req.target_database.as_deref(), &stmts)
+                    .await
+                    .with_context(|| format!("写入目标表 \"{dst_table}\" 数据失败"))?;
+                rows_copied += batch_len;
+
+                if last_emit.elapsed().as_millis() >= PROGRESS_INTERVAL_MS as u128 {
+                    last_emit = Instant::now();
+                    emit_progress(
+                        progress_cb.as_ref(),
+                        &task_id,
+                        "copy_table",
+                        "copying",
+                        rows_copied as usize,
+                        estimated_rows,
+                        None,
+                        None,
+                        start.elapsed().as_millis() as u64,
+                        format!("已复制 {rows_copied} 行数据..."),
+                    );
+                }
+            }
+
+            producer_handle
+                .await
+                .map_err(|e| anyhow::anyhow!("流式读取源表任务异常终止: {e}"))??;
+        }
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let message = if req.include_data {
+        format!("已复制表 \"{dst_table}\"（共 {rows_copied} 行，耗时 {elapsed_ms}ms）")
+    } else {
+        format!("已复制表结构 \"{dst_table}\"（耗时 {elapsed_ms}ms）")
+    };
+
+    emit_progress(
+        progress_cb.as_ref(),
+        &task_id,
+        "copy_table",
+        "done",
+        rows_copied as usize,
+        Some(rows_copied),
+        None,
+        None,
+        elapsed_ms,
+        message.clone(),
+    );
+
+    Ok(CopyTableResult {
+        target_table: dst_table.to_string(),
+        rows_copied,
+        execution_ms: elapsed_ms,
+        message,
+    })
 }
 
 pub fn encode_csv_cell(v: &Value, null_mode: &str) -> String {

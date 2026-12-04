@@ -8,14 +8,15 @@ use ferrodb_lib::drivers::{
     QueryCancelContext, SqlDatabaseDriver,
 };
 use ferrodb_lib::models::{
-    BatchMutationRequest, ColumnDef, ConnectionConfig, ConnectionInput, CsvPreviewRequest,
-    DbDriver, EnvKind, ExportRequest, ExportResultSetRequest, ImportRequest, PageQueryRequest,
-    RowMutation, TransferFormat,
+    BatchMutationRequest, ColumnDef, ConnectionConfig, ConnectionInput, CopyTableRequest,
+    CsvPreviewRequest, DbDriver, EnvKind, ExportRequest, ExportResultSetRequest, ImportRequest,
+    PageQueryRequest, RowMutation, TransferFormat,
 };
 use ferrodb_lib::storage::AppStorage;
 use ferrodb_lib::transfer::{
-    build_batched_insert_statements, preview_csv_import, run_export, run_export_result_set,
-    run_export_with_progress, run_import, run_import_with_progress, ProgressCallback,
+    build_batched_insert_statements, preview_csv_import, run_copy_table_with_progress, run_export,
+    run_export_result_set, run_export_with_progress, run_import, run_import_with_progress,
+    ProgressCallback,
 };
 use serde_json::{json, Map};
 use std::sync::atomic::AtomicBool;
@@ -1504,4 +1505,164 @@ fn builds_oracle_insert_all_and_single_row_insert() {
         single[0],
         "INSERT INTO \"HR\".\"EMPLOYEES\" (\"ID\", \"NAME\") VALUES (3, 'Carol')"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_sqlite_table_structure_and_data() {
+    let tmp_dir = std::env::temp_dir().join(format!("ferrodb-copy-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let src_db = tmp_dir.join("src.db");
+    let dst_db = tmp_dir.join("dst.db");
+    SqliteDriver::create_database_file(src_db.to_str().unwrap())
+        .await
+        .unwrap();
+    SqliteDriver::create_database_file(dst_db.to_str().unwrap())
+        .await
+        .unwrap();
+
+    let make_conn = |id: &str, path: &std::path::Path| ConnectionConfig {
+        id: id.to_string(),
+        name: id.to_string(),
+        group: "Test".to_string(),
+        driver: DbDriver::Sqlite,
+        env: EnvKind::Dev,
+        host: None,
+        port: None,
+        database: None,
+        username: None,
+        password: None,
+        file_path: Some(path.to_string_lossy().to_string()),
+        use_tls: false,
+        ssh: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+
+    let src_conn = make_conn("src", &src_db);
+    let dst_conn = make_conn("dst", &dst_db);
+    let src_drv: Arc<dyn SqlDatabaseDriver> =
+        Arc::new(SqliteDriver::connect(&src_conn).await.unwrap());
+    let dst_drv: Arc<dyn SqlDatabaseDriver> =
+        Arc::new(SqliteDriver::connect(&dst_conn).await.unwrap());
+
+    src_drv
+        .apply_ddl(
+            None,
+            "CREATE TABLE \"orders\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"title\" TEXT NOT NULL, \"amount\" REAL);
+             CREATE INDEX \"idx_orders_title\" ON \"orders\" (\"title\");
+             INSERT INTO \"orders\" (\"title\", \"amount\") VALUES ('First', 12.5), ('Second', 99.0);",
+        )
+        .await
+        .unwrap();
+
+    // 1. Same-connection structure + data copy
+    let same_res = run_copy_table_with_progress(
+        src_drv.clone(),
+        src_drv.clone(),
+        &CopyTableRequest {
+            source_connection_id: "src".into(),
+            source_database: None,
+            source_table: "orders".into(),
+            target_connection_id: "src".into(),
+            target_database: None,
+            target_table: "orders_copy".into(),
+            include_data: true,
+            task_id: None,
+        },
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(same_res.rows_copied, 2);
+
+    let same_rows = src_drv
+        .execute_sql(None, "SELECT \"id\", \"title\", \"amount\" FROM \"orders_copy\" ORDER BY \"id\"")
+        .await
+        .unwrap();
+    assert_eq!(same_rows.rows.len(), 2);
+    assert_eq!(same_rows.rows[0][1], json!("First"));
+    assert_eq!(same_rows.rows[1][2], json!(99.0));
+
+    // 2. Duplicate target rejection
+    let dup_res = run_copy_table_with_progress(
+        src_drv.clone(),
+        src_drv.clone(),
+        &CopyTableRequest {
+            source_connection_id: "src".into(),
+            source_database: None,
+            source_table: "orders".into(),
+            target_connection_id: "src".into(),
+            target_database: None,
+            target_table: "orders_copy".into(),
+            include_data: false,
+            task_id: None,
+        },
+        true,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(dup_res.is_err());
+
+    // 3. Cross-connection streaming structure-only & structure+data copy
+    let schema_only = run_copy_table_with_progress(
+        src_drv.clone(),
+        dst_drv.clone(),
+        &CopyTableRequest {
+            source_connection_id: "src".into(),
+            source_database: None,
+            source_table: "orders".into(),
+            target_connection_id: "dst".into(),
+            target_database: None,
+            target_table: "orders_empty".into(),
+            include_data: false,
+            task_id: None,
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(schema_only.rows_copied, 0);
+    let empty_check = dst_drv
+        .execute_sql(None, "SELECT COUNT(*) FROM \"orders_empty\"")
+        .await
+        .unwrap();
+    assert_eq!(empty_check.rows[0][0], json!(0));
+
+    let cross_full = run_copy_table_with_progress(
+        src_drv.clone(),
+        dst_drv.clone(),
+        &CopyTableRequest {
+            source_connection_id: "src".into(),
+            source_database: None,
+            source_table: "orders".into(),
+            target_connection_id: "dst".into(),
+            target_database: None,
+            target_table: "orders_remote".into(),
+            include_data: true,
+            task_id: None,
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cross_full.rows_copied, 2);
+    let remote_rows = dst_drv
+        .execute_sql(None, "SELECT \"title\" FROM \"orders_remote\" ORDER BY \"id\"")
+        .await
+        .unwrap();
+    assert_eq!(remote_rows.rows, vec![vec![json!("First")], vec![json!("Second")]]);
+
+    src_drv.close().await;
+    dst_drv.close().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

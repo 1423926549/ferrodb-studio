@@ -14,19 +14,19 @@ use crate::drivers::{
 };
 use crate::models::{
     ApplyDdlRequest, BatchMutationRequest, CancelQueryResult, ConnectionConfig, ConnectionInput,
-    CsvPreviewRequest, CsvPreviewResult, DbDriver, DdlPreviewRequest, ExecuteSqlRequest,
-    ExportRequest, ExportResult, ExportResultSetRequest, ImportRequest, ImportResult,
-    MongoCollectionRequest, MongoCommandRequest, MongoCommandResult, MongoDeleteRequest,
-    MongoFindRequest, MongoFindResult, MongoIndexInfo, MongoInsertRequest, MongoUpdateRequest,
-    ObjectTree, PageQueryRequest, QueryHistoryEntry, QueryResult, RedisCommandResult,
-    RedisKeyDetail, RedisSaveKeyRequest, RedisScanPage, TableObject, TableSchema,
-    TestConnectionResult,
+    CopyTableRequest, CopyTableResult, CsvPreviewRequest, CsvPreviewResult, DbDriver,
+    DdlPreviewRequest, ExecuteSqlRequest, ExportRequest, ExportResult, ExportResultSetRequest,
+    ImportRequest, ImportResult, MongoCollectionRequest, MongoCommandRequest, MongoCommandResult,
+    MongoDeleteRequest, MongoFindRequest, MongoFindResult, MongoIndexInfo, MongoInsertRequest,
+    MongoUpdateRequest, ObjectTree, PageQueryRequest, QueryHistoryEntry, QueryResult,
+    RedisCommandResult, RedisKeyDetail, RedisSaveKeyRequest, RedisScanPage, TableObject,
+    TableSchema, TestConnectionResult,
 };
 use crate::ssh_tunnel::ActiveTunnel;
 use crate::storage::AppStorage;
 use crate::transfer::{
-    preview_csv_import as run_csv_preview, run_export_result_set, run_export_with_progress,
-    run_import_with_progress, ProgressCallback,
+    preview_csv_import as run_csv_preview, run_copy_table_with_progress, run_export_result_set,
+    run_export_with_progress, run_import_with_progress, ProgressCallback,
 };
 use chrono::Utc;
 use std::collections::HashMap;
@@ -991,6 +991,72 @@ pub async fn import_data(
 }
 
 #[tauri::command]
+pub async fn copy_table(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: CopyTableRequest,
+) -> Result<CopyTableResult, String> {
+    let source_drv = get_sql_driver(&state, &req.source_connection_id).await?;
+    let target_drv = get_sql_driver(&state, &req.target_connection_id).await?;
+    let same_connection = req.source_connection_id == req.target_connection_id;
+    let target_driver = target_drv.driver_kind();
+
+    let task_id = req.task_id.clone().filter(|s| !s.trim().is_empty());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_ctx = QueryCancelContext::new();
+    let db_cancelled = Arc::new(AtomicBool::new(false));
+
+    if let Some(tid) = task_id.as_ref() {
+        state
+            .active_transfers
+            .write()
+            .await
+            .insert(tid.clone(), cancel_flag.clone());
+        state.active_queries.write().await.insert(
+            tid.clone(),
+            ActiveQueryState {
+                cancel: cancel_ctx.clone(),
+                db_cancelled: db_cancelled.clone(),
+                driver: target_driver,
+            },
+        );
+    }
+
+    let progress_cb: Option<ProgressCallback> = task_id.as_ref().map(|_| {
+        let app_handle = app.clone();
+        Arc::new(move |ev| {
+            let _ = app_handle.emit("transfer-progress", ev);
+        }) as ProgressCallback
+    });
+
+    let cancel_wait = cancel_ctx.clone();
+    let res = tokio::select! {
+        biased;
+        _ = cancel_wait.wait_cancelled() => Err(anyhow::anyhow!("已取消复制表")),
+        out = run_copy_table_with_progress(
+            source_drv,
+            target_drv,
+            &req,
+            same_connection,
+            Some(cancel_flag.clone()),
+            Some(cancel_ctx.clone()),
+            progress_cb,
+        ) => out,
+    };
+
+    if let Some(tid) = task_id.as_deref() {
+        state.active_transfers.write().await.remove(tid);
+        state.active_queries.write().await.remove(tid);
+    }
+
+    if cancel_ctx.is_cancelled() || cancel_flag.load(Ordering::Relaxed) {
+        return Err("已取消复制表".to_string());
+    }
+
+    res.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub async fn cancel_transfer(
     state: State<'_, AppState>,
     task_id: String,
@@ -1013,4 +1079,112 @@ pub async fn read_text_file(path: String) -> Result<String, String> {
 pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
     crate::storage::write_file_atomic(std::path::Path::new(&path), content.as_bytes())
         .map_err(|e| format!("写入文件失败: {e:#}"))
+}
+
+fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接不能为空".to_string());
+    }
+    if trimmed.len() > 8192 {
+        return Err("外部链接长度超出限制".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("外部链接包含非法空白或控制字符".to_string());
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 外部链接".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res <= 32 {
+        return Err(format!("打开系统浏览器失败 (ShellExecuteW 返回 {res})"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let valid_url = validate_external_url(&url)?;
+    open_url_in_browser(valid_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn validates_external_urls_strictly() {
+        assert!(validate_external_url(
+            "https://github.com/1423926549/ferrodb-studio/issues/new?title=a&body=b&labels=bug"
+        )
+        .is_ok());
+        assert!(validate_external_url("http://8.136.147.17/ferrodb/").is_ok());
+
+        assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("   ").is_err());
+        assert!(validate_external_url("https://github.com/foo bar").is_err());
+        assert!(validate_external_url("https://github.com/foo\r\nbar").is_err());
+
+        let too_long = format!("https://github.com/{}", "a".repeat(8200));
+        assert!(validate_external_url(&too_long).is_err());
+    }
 }

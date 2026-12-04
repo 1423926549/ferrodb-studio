@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   ArrowUpCircle,
   Lock,
+  MessageSquarePlus,
   Minus,
   Moon,
   Plus,
@@ -24,6 +25,7 @@ interface TopbarIslandProps {
   onChangePolarity: (next: ThemePolarity) => void;
   onNewQuery: () => void;
   onOpenUpdateModal: () => void;
+  onOpenFeedbackModal: () => void;
   onOpenCommandPalette: () => void;
   onOpenNewConnection: () => void;
 }
@@ -39,6 +41,7 @@ export const TopbarIsland: React.FC<TopbarIslandProps> = ({
   onChangePolarity,
   onNewQuery,
   onOpenUpdateModal,
+  onOpenFeedbackModal,
   onOpenCommandPalette,
   onOpenNewConnection,
 }) => {
@@ -194,6 +197,16 @@ export const TopbarIsland: React.FC<TopbarIslandProps> = ({
         >
           {hasAvailableUpdate ? <span className="led-dot led-ok" /> : <ArrowUpCircle size={14} />}
           <span>{hasAvailableUpdate ? '有新版本' : '检查更新'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenFeedbackModal}
+          className="btn-ferro"
+          title="意见反馈 (GitHub Issues)"
+        >
+          <MessageSquarePlus size={14} />
+          <span>意见反馈</span>
         </button>
 
         <button type="button" onClick={onOpenCommandPalette} className="btn-ferro" title="全局命令面板 (Ctrl+K)">
