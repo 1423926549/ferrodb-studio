@@ -51,12 +51,30 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
 }) => {
   const [ctxMenu, setCtxMenu] = useState<TabContextState | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dragPreview, setDragPreview] = useState<{
+    title: string;
+    kind: WorkspaceTab['kind'];
+    x: number;
+    y: number;
+  } | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{
     index: number;
     side: 'left' | 'right';
   } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const tabElsRef = useRef<Array<HTMLDivElement | null>>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const suppressClickRef = useRef(false);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  tabElsRef.current.length = tabs.length;
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -79,6 +97,162 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       window.removeEventListener('resize', close);
     };
   }, [ctxMenu]);
+
+  const handleTabPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    idx: number,
+    tab: WorkspaceTab,
+  ) => {
+    if (!onReorderTabs || tabs.length <= 1 || e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
+
+    cleanupDragRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let currentIndicator: { index: number; side: 'left' | 'right' } | null = null;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+
+    const computeDropIndicator = (
+      clientX: number,
+    ): { index: number; side: 'left' | 'right' } | null => {
+      const rects: { idx: number; rect: DOMRect }[] = [];
+      for (let i = 0; i < tabs.length; i += 1) {
+        const el = tabElsRef.current[i];
+        if (el) {
+          rects.push({ idx: i, rect: el.getBoundingClientRect() });
+        }
+      }
+      if (rects.length === 0) return null;
+
+      let chosen: { index: number; side: 'left' | 'right' };
+      const first = rects[0];
+      const last = rects[rects.length - 1];
+      if (clientX <= first.rect.left) {
+        chosen = { index: first.idx, side: 'left' };
+      } else if (clientX >= last.rect.right) {
+        chosen = { index: last.idx, side: 'right' };
+      } else {
+        let hit = rects.find((item) => clientX >= item.rect.left && clientX <= item.rect.right);
+        if (!hit) {
+          let bestDist = Infinity;
+          for (const item of rects) {
+            const center = item.rect.left + item.rect.width / 2;
+            const dist = Math.abs(clientX - center);
+            if (dist < bestDist) {
+              bestDist = dist;
+              hit = item;
+            }
+          }
+        }
+        if (!hit) return null;
+        const side: 'left' | 'right' =
+          clientX < hit.rect.left + hit.rect.width / 2 ? 'left' : 'right';
+        chosen = { index: hit.idx, side };
+      }
+
+      let target = chosen.side === 'left' ? chosen.index : chosen.index + 1;
+      if (idx < target) target -= 1;
+      return target === idx ? null : chosen;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onEscapeKey, true);
+      if (started) {
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+      }
+      setDragIndex(null);
+      setDropIndicator(null);
+      setDragPreview(null);
+      if (cleanupDragRef.current === cleanup) {
+        cleanupDragRef.current = null;
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (!started) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) {
+          return;
+        }
+        started = true;
+        setCtxMenu(null);
+        setDragIndex(idx);
+        document.body.style.cursor = 'grabbing';
+        document.body.style.userSelect = 'none';
+      }
+
+      setDragPreview({
+        title: tab.title,
+        kind: tab.kind,
+        x: ev.clientX,
+        y: ev.clientY,
+      });
+
+      const scrollEl = scrollRef.current;
+      if (scrollEl) {
+        const containerRect = scrollEl.getBoundingClientRect();
+        if (ev.clientX < containerRect.left + 32) {
+          scrollEl.scrollLeft -= 12;
+        } else if (ev.clientX > containerRect.right - 32) {
+          scrollEl.scrollLeft += 12;
+        }
+      }
+
+      const nextIndicator = computeDropIndicator(ev.clientX);
+      if (
+        nextIndicator?.index !== currentIndicator?.index ||
+        nextIndicator?.side !== currentIndicator?.side
+      ) {
+        currentIndicator = nextIndicator;
+        setDropIndicator(nextIndicator);
+      }
+    };
+
+    const onPointerUp = () => {
+      const wasStarted = started;
+      const finalIndicator = currentIndicator;
+      cleanup();
+
+      if (wasStarted) {
+        suppressClickRef.current = true;
+        window.requestAnimationFrame(() => {
+          suppressClickRef.current = false;
+        });
+
+        if (finalIndicator) {
+          let target = finalIndicator.side === 'left' ? finalIndicator.index : finalIndicator.index + 1;
+          if (idx < target) target -= 1;
+          if (target !== idx) {
+            onReorderTabs(idx, target);
+          }
+        }
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    const onEscapeKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cleanup();
+      }
+    };
+
+    cleanupDragRef.current = cleanup;
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onEscapeKey, true);
+  };
 
   const iconForKind = (kind: WorkspaceTab['kind']) => {
     switch (kind) {
@@ -112,6 +286,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       style={{ borderColor: 'var(--border-color)', background: 'var(--island-bg)' }}
     >
       <div
+        ref={scrollRef}
         className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto overflow-y-hidden tab-scroll"
         onWheel={(e) => {
           if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
@@ -131,40 +306,17 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
           return (
             <div
               key={tab.id}
-              draggable={Boolean(onReorderTabs)}
-              onDragStart={(e) => {
-                setDragIndex(idx);
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', tab.id);
+              ref={(el) => {
+                tabElsRef.current[idx] = el;
               }}
-              onDragOver={(e) => {
-                if (dragIndex === null) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                const rect = e.currentTarget.getBoundingClientRect();
-                const side = e.clientX < rect.left + rect.width / 2 ? 'left' : 'right';
-                if (!dropIndicator || dropIndicator.index !== idx || dropIndicator.side !== side) {
-                  setDropIndicator({ index: idx, side });
+              onPointerDown={(e) => handleTabPointerDown(e, idx, tab)}
+              onClick={() => {
+                if (suppressClickRef.current) {
+                  suppressClickRef.current = false;
+                  return;
                 }
+                onSelectTab(tab.id);
               }}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (dragIndex !== null) {
-                  const side = dropIndicator?.index === idx ? dropIndicator.side : 'left';
-                  let target = side === 'left' ? idx : idx + 1;
-                  if (dragIndex < target) target -= 1;
-                  if (target !== dragIndex) {
-                    onReorderTabs?.(dragIndex, target);
-                  }
-                }
-                setDragIndex(null);
-                setDropIndicator(null);
-              }}
-              onDragEnd={() => {
-                setDragIndex(null);
-                setDropIndicator(null);
-              }}
-              onClick={() => onSelectTab(tab.id)}
               onAuxClick={(e) => {
                 if (e.button === 1) {
                   e.preventDefault();
@@ -180,7 +332,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                 const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
                 setCtxMenu({ tabId: tab.id, index: idx, x, y });
               }}
-              className={`tab-item group ${isActive ? 'active' : ''} ${
+              className={`tab-item group select-none ${isActive ? 'active' : ''} ${
                 isDragging ? 'opacity-45' : ''
               }`}
               style={indicatorShadow ? { boxShadow: indicatorShadow } : undefined}
@@ -226,6 +378,26 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       >
         <Plus size={15} />
       </button>
+
+      {dragPreview &&
+        createPortal(
+          <div
+            className="fixed pointer-events-none z-[9999] px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 select-none"
+            style={{
+              left: dragPreview.x + 12,
+              top: dragPreview.y - 16,
+              background: 'var(--surface-elevated)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: 'var(--island-shadow)',
+              color: 'var(--text-primary)',
+              backdropFilter: 'blur(14px)',
+            }}
+          >
+            <span style={{ color: 'var(--accent)' }}>{iconForKind(dragPreview.kind)}</span>
+            <span className="max-w-[180px] truncate">{dragPreview.title}</span>
+          </div>,
+          portalTarget,
+        )}
 
       {ctxMenu &&
         createPortal(
