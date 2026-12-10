@@ -18,15 +18,23 @@ use serde_json::{json, Value};
 use sqlx::mysql::{
     MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode,
 };
-use sqlx::{Column, Either, Executor, Row, TypeInfo, ValueRef};
-use std::collections::HashSet;
+use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::{Mutex, RwLock};
+
+struct MysqlPinnedSession {
+    conn: MySqlConnection,
+    last_requested_db: Option<String>,
+}
 
 pub struct MysqlDriver {
     pool: MySqlPool,
+    connect_opts: MySqlConnectOptions,
     default_db: Option<String>,
+    pinned_sessions: Arc<RwLock<HashMap<String, Arc<Mutex<MysqlPinnedSession>>>>>,
 }
 
 impl MysqlDriver {
@@ -48,10 +56,10 @@ impl MysqlDriver {
                 .acquire_timeout(std::time::Duration::from_secs(10))
         };
 
-        let pool = if cfg.use_tls {
+        let (pool, connect_opts) = if cfg.use_tls {
             let tls_opts = opts.ssl_mode(MySqlSslMode::Required);
-            match pool_opts().connect_with(tls_opts).await {
-                Ok(p) => p,
+            match pool_opts().connect_with(tls_opts.clone()).await {
+                Ok(p) => (p, tls_opts),
                 Err(err) if is_tls_handshake_error(&err) => {
                     return Err(anyhow::Error::new(err)).with_context(|| {
                         format!(
@@ -66,14 +74,15 @@ impl MysqlDriver {
             }
         } else {
             let preferred_opts = opts.clone().ssl_mode(MySqlSslMode::Preferred);
-            match pool_opts().connect_with(preferred_opts).await {
-                Ok(p) => p,
+            match pool_opts().connect_with(preferred_opts.clone()).await {
+                Ok(p) => (p, preferred_opts),
                 Err(err) if is_tls_handshake_error(&err) => {
                     let plain_opts = opts.ssl_mode(MySqlSslMode::Disabled);
-                    pool_opts()
-                        .connect_with(plain_opts)
+                    let p = pool_opts()
+                        .connect_with(plain_opts.clone())
                         .await
-                        .with_context(|| format!("连接 MySQL {host}:{port} 失败"))?
+                        .with_context(|| format!("连接 MySQL {host}:{port} 失败"))?;
+                    (p, plain_opts)
                 }
                 Err(err) => {
                     return Err(anyhow::Error::new(err))
@@ -84,8 +93,36 @@ impl MysqlDriver {
 
         Ok(Self {
             pool,
+            connect_opts,
             default_db: cfg.database.clone().filter(|s| !s.trim().is_empty()),
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    async fn get_or_create_pinned_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<MysqlPinnedSession>>> {
+        if let Some(existing) = self.pinned_sessions.read().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let conn = MySqlConnection::connect_with(&self.connect_opts)
+            .await
+            .context("建立 MySQL 标签页会话连接失败")?;
+        let created = Arc::new(Mutex::new(MysqlPinnedSession {
+            conn,
+            last_requested_db: None,
+        }));
+        let mut guard = self.pinned_sessions.write().await;
+        if let Some(existing) = guard.get(session_id).cloned() {
+            drop(guard);
+            if let Ok(mutex) = Arc::try_unwrap(created) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+            return Ok(existing);
+        }
+        guard.insert(session_id.to_string(), created.clone());
+        Ok(created)
     }
 
     fn resolve_db<'a>(&'a self, req_db: Option<&'a str>) -> Option<&'a str> {
@@ -836,6 +873,80 @@ impl SqlDatabaseDriver for MysqlDriver {
             .map_err(|e| anyhow::anyhow!("SQL 执行任务异常中断: {e}"))?
     }
 
+    async fn execute_sql_in_session(
+        &self,
+        session_id: &str,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        let stmts = split_sql_statements(sql);
+        if stmts.is_empty() {
+            anyhow::bail!("SQL 语句为空");
+        }
+
+        let session_arc = self.get_or_create_pinned_session(session_id).await?;
+        let mut guard = session_arc.lock().await;
+
+        let thread_id = match sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
+            .fetch_one(&mut guard.conn)
+            .await
+        {
+            Ok(tid) => Some(tid),
+            Err(_) => {
+                guard.conn = MySqlConnection::connect_with(&self.connect_opts)
+                    .await
+                    .context("重新建立 MySQL 标签页会话连接失败")?;
+                guard.last_requested_db = None;
+                sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
+                    .fetch_one(&mut guard.conn)
+                    .await
+                    .ok()
+            }
+        };
+
+        if let (Some(ctx), Some(tid)) = (&cancel, thread_id) {
+            let mut srv = ctx.server_handle.lock().await;
+            *srv = Some(ServerCancelHandle::Mysql {
+                pool: self.pool.clone(),
+                thread_id: tid,
+            });
+        }
+
+        let target_db = self.resolve_db(database).map(|s| s.to_string());
+        if !has_database_ddl(&stmts) {
+            if let Some(db) = target_db.as_deref() {
+                if guard.last_requested_db.as_deref() != Some(db) {
+                    let use_sql = format!("USE {}", quote_ident(DbDriver::Mysql, db));
+                    exec_mysql_raw(&mut guard.conn, &use_sql)
+                        .await
+                        .with_context(|| format!("切换 MySQL 数据库 {db} 失败"))?;
+                    guard.last_requested_db = Some(db.to_string());
+                }
+            }
+        }
+
+        let (statement_results, total_affected) =
+            run_mysql_script(&mut guard.conn, &stmts, cancel.as_ref()).await?;
+
+        let elapsed = start.elapsed().as_millis() as u64;
+        Ok(build_mysql_query_result(
+            statement_results,
+            total_affected,
+            elapsed,
+        ))
+    }
+
+    async fn close_sql_session(&self, session_id: &str) {
+        let removed = self.pinned_sessions.write().await.remove(session_id);
+        if let Some(arc) = removed {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+        }
+    }
+
     async fn apply_ddl(&self, database: Option<&str>, ddl_sql: &str) -> Result<u64> {
         let pool = self.pool.clone();
         let target_db = self.resolve_db(database).map(|s| s.to_string());
@@ -1058,6 +1169,18 @@ impl SqlDatabaseDriver for MysqlDriver {
     }
 
     async fn close(&self) {
+        let drained: Vec<_> = self
+            .pinned_sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for arc in drained {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+        }
         self.pool.close().await;
     }
 }
@@ -1234,6 +1357,18 @@ async fn execute_mysql_sql_inner(
         };
 
     let elapsed = start.elapsed().as_millis() as u64;
+    Ok(build_mysql_query_result(
+        statement_results,
+        total_affected,
+        elapsed,
+    ))
+}
+
+fn build_mysql_query_result(
+    statement_results: Vec<StatementResult>,
+    total_affected: u64,
+    elapsed: u64,
+) -> QueryResult {
     let primary = statement_results
         .iter()
         .rev()
@@ -1250,7 +1385,7 @@ async fn execute_mysql_sql_inner(
         } else {
             p.message
         };
-        Ok(QueryResult {
+        QueryResult {
             columns: p.columns,
             rows: p.rows,
             total_count: None,
@@ -1263,9 +1398,9 @@ async fn execute_mysql_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     } else {
-        Ok(QueryResult {
+        QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             total_count: None,
@@ -1278,6 +1413,6 @@ async fn execute_mysql_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     }
 }

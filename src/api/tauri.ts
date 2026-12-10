@@ -89,6 +89,7 @@ export const api = {
     connectionId: string;
     database?: string;
     sql: string;
+    sessionId?: string;
     queryId?: string;
     page?: number;
     pageSize?: number | null;
@@ -96,6 +97,9 @@ export const api = {
 
   cancelQuery: (queryId: string) =>
     invoke<CancelQueryResult>('cancel_query', { queryId }),
+
+  closeQuerySession: (connectionId: string, sessionId: string) =>
+    invoke<void>('close_query_session', { connectionId, sessionId }),
 
   getQueryHistory: () => invoke<QueryHistoryEntry[]>('get_query_history'),
   clearQueryHistory: () => invoke<void>('clear_query_history'),

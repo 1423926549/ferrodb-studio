@@ -533,12 +533,36 @@ pub async fn execute_sql(
         );
     }
 
+    let session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
     let start = Instant::now();
     let cancel_wait = cancel_ctx.clone();
     let res = tokio::select! {
         biased;
         _ = cancel_wait.wait_cancelled() => Err(anyhow::anyhow!("查询已取消")),
-        out = drv.execute_sql_cancellable(req.database.as_deref(), &effective_sql, Some(cancel_ctx.clone())) => out,
+        out = async {
+            if let Some(sid) = session_id.as_deref() {
+                drv.execute_sql_in_session(
+                    sid,
+                    req.database.as_deref(),
+                    &effective_sql,
+                    Some(cancel_ctx.clone()),
+                )
+                .await
+            } else {
+                drv.execute_sql_cancellable(
+                    req.database.as_deref(),
+                    &effective_sql,
+                    Some(cancel_ctx.clone()),
+                )
+                .await
+            }
+        } => out,
     };
 
     {
@@ -547,6 +571,11 @@ pub async fn execute_sql(
     }
 
     let was_cancelled = cancel_ctx.is_cancelled();
+    if was_cancelled {
+        if let Some(sid) = session_id.as_deref() {
+            drv.close_sql_session(sid).await;
+        }
+    }
     let was_db_cancelled = db_cancelled.load(Ordering::SeqCst);
     let final_res = if was_cancelled {
         if was_db_cancelled {
@@ -624,6 +653,29 @@ pub async fn execute_sql(
     let _ = state.storage.append_history(entry);
 
     final_res
+}
+
+#[tauri::command]
+pub async fn close_query_session(
+    state: State<'_, AppState>,
+    connection_id: String,
+    session_id: String,
+) -> Result<(), String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let drv = {
+        let sessions = state.sessions.read().await;
+        sessions.get(&connection_id).and_then(|sess| match &sess.handle {
+            DriverHandle::Sql(d) => Some(d.clone()),
+            _ => None,
+        })
+    };
+    if let Some(d) = drv {
+        d.close_sql_session(sid).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]

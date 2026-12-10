@@ -18,16 +18,24 @@ use serde_json::{json, Value};
 use sqlx::postgres::{
     PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, PgSslMode, PgValueFormat,
 };
-use sqlx::{Column, Either, Executor, Row, TypeInfo, ValueRef};
-use std::collections::HashSet;
+use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
+
+struct PgPinnedSession {
+    conn: PgConnection,
+    database: String,
+}
 
 pub struct PostgresDriver {
     pool: PgPool,
+    connect_opts: PgConnectOptions,
     database: String,
+    pinned_sessions: Arc<RwLock<HashMap<String, Arc<Mutex<PgPinnedSession>>>>>,
 }
 
 impl PostgresDriver {
@@ -53,10 +61,10 @@ impl PostgresDriver {
                 .acquire_timeout(std::time::Duration::from_secs(10))
         };
 
-        let pool = if cfg.use_tls {
+        let (pool, connect_opts) = if cfg.use_tls {
             let tls_opts = opts.ssl_mode(PgSslMode::Require);
-            match pool_opts().connect_with(tls_opts).await {
-                Ok(p) => p,
+            match pool_opts().connect_with(tls_opts.clone()).await {
+                Ok(p) => (p, tls_opts),
                 Err(err) if is_tls_handshake_error(&err) => {
                     return Err(anyhow::Error::new(err)).with_context(|| {
                         format!(
@@ -71,14 +79,15 @@ impl PostgresDriver {
             }
         } else {
             let preferred_opts = opts.clone().ssl_mode(PgSslMode::Prefer);
-            match pool_opts().connect_with(preferred_opts).await {
-                Ok(p) => p,
+            match pool_opts().connect_with(preferred_opts.clone()).await {
+                Ok(p) => (p, preferred_opts),
                 Err(err) if is_tls_handshake_error(&err) => {
                     let plain_opts = opts.ssl_mode(PgSslMode::Disable);
-                    pool_opts()
-                        .connect_with(plain_opts)
+                    let p = pool_opts()
+                        .connect_with(plain_opts.clone())
                         .await
-                        .with_context(|| format!("连接 PostgreSQL {host}:{port}/{db_name} 失败"))?
+                        .with_context(|| format!("连接 PostgreSQL {host}:{port}/{db_name} 失败"))?;
+                    (p, plain_opts)
                 }
                 Err(err) => {
                     return Err(anyhow::Error::new(err))
@@ -89,8 +98,42 @@ impl PostgresDriver {
 
         Ok(Self {
             pool,
+            connect_opts,
             database: db_name,
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    async fn open_pg_pinned_conn(&self, database: &str) -> Result<PgConnection> {
+        let opts = self.connect_opts.clone().database(database);
+        PgConnection::connect_with(&opts)
+            .await
+            .with_context(|| format!("建立 PostgreSQL 标签页会话连接失败（数据库 {database}）"))
+    }
+
+    async fn get_or_create_pinned_session(
+        &self,
+        session_id: &str,
+        database: &str,
+    ) -> Result<Arc<Mutex<PgPinnedSession>>> {
+        if let Some(existing) = self.pinned_sessions.read().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let conn = self.open_pg_pinned_conn(database).await?;
+        let created = Arc::new(Mutex::new(PgPinnedSession {
+            conn,
+            database: database.to_string(),
+        }));
+        let mut guard = self.pinned_sessions.write().await;
+        if let Some(existing) = guard.get(session_id).cloned() {
+            drop(guard);
+            if let Ok(mutex) = Arc::try_unwrap(created) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+            return Ok(existing);
+        }
+        guard.insert(session_id.to_string(), created.clone());
+        Ok(created)
     }
 
     fn split_schema_table<'a>(&self, table_name: &'a str) -> (&'a str, &'a str) {
@@ -987,6 +1030,80 @@ impl SqlDatabaseDriver for PostgresDriver {
             .map_err(|e| anyhow::anyhow!("SQL 执行任务异常中断: {e}"))?
     }
 
+    async fn execute_sql_in_session(
+        &self,
+        session_id: &str,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        let stmts = split_sql_statements(sql);
+        if stmts.is_empty() {
+            anyhow::bail!("SQL 语句为空");
+        }
+
+        let target_db = database
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.database)
+            .to_string();
+
+        let session_arc = self
+            .get_or_create_pinned_session(session_id, &target_db)
+            .await?;
+        let mut guard = session_arc.lock().await;
+
+        if guard.database != target_db {
+            let next_conn = self.open_pg_pinned_conn(&target_db).await?;
+            let old_conn = std::mem::replace(&mut guard.conn, next_conn);
+            guard.database = target_db.clone();
+            let _ = old_conn.close().await;
+        }
+
+        let backend_pid = match sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&mut guard.conn)
+            .await
+        {
+            Ok(pid) => Some(pid),
+            Err(_) => {
+                let db_to_open = guard.database.clone();
+                guard.conn = self.open_pg_pinned_conn(&db_to_open).await?;
+                sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                    .fetch_one(&mut guard.conn)
+                    .await
+                    .ok()
+            }
+        };
+
+        if let (Some(ctx), Some(pid)) = (&cancel, backend_pid) {
+            let mut srv = ctx.server_handle.lock().await;
+            *srv = Some(ServerCancelHandle::Postgres {
+                pool: self.pool.clone(),
+                backend_pid: pid,
+            });
+        }
+
+        let (statement_results, total_affected) =
+            run_pg_script(&mut guard.conn, &stmts, cancel.as_ref()).await?;
+
+        let elapsed = start.elapsed().as_millis() as u64;
+        Ok(build_pg_query_result(
+            statement_results,
+            total_affected,
+            elapsed,
+        ))
+    }
+
+    async fn close_sql_session(&self, session_id: &str) {
+        let removed = self.pinned_sessions.write().await.remove(session_id);
+        if let Some(arc) = removed {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+        }
+    }
+
     async fn apply_ddl(&self, database: Option<&str>, ddl_sql: &str) -> Result<u64> {
         let stmts = split_sql_statements(ddl_sql);
         let non_tx = stmts.iter().any(|stmt| {
@@ -1105,6 +1222,18 @@ impl SqlDatabaseDriver for PostgresDriver {
     }
 
     async fn close(&self) {
+        let drained: Vec<_> = self
+            .pinned_sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for arc in drained {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().conn.close().await;
+            }
+        }
         self.pool.close().await;
     }
 }
@@ -1249,6 +1378,18 @@ async fn execute_pg_sql_inner(
         };
 
     let elapsed = start.elapsed().as_millis() as u64;
+    Ok(build_pg_query_result(
+        statement_results,
+        total_affected,
+        elapsed,
+    ))
+}
+
+fn build_pg_query_result(
+    statement_results: Vec<StatementResult>,
+    total_affected: u64,
+    elapsed: u64,
+) -> QueryResult {
     let primary = statement_results
         .iter()
         .rev()
@@ -1265,7 +1406,7 @@ async fn execute_pg_sql_inner(
         } else {
             p.message
         };
-        Ok(QueryResult {
+        QueryResult {
             columns: p.columns,
             rows: p.rows,
             total_count: None,
@@ -1278,9 +1419,9 @@ async fn execute_pg_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     } else {
-        Ok(QueryResult {
+        QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             total_count: None,
@@ -1293,6 +1434,6 @@ async fn execute_pg_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     }
 }

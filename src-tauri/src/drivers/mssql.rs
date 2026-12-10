@@ -19,16 +19,27 @@ use std::sync::Arc;
 use std::time::Instant;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+struct MssqlPinnedSession {
+    client: Client<Compat<TcpStream>>,
+    last_requested_db: Option<String>,
+}
 
 pub struct MssqlDriver {
     client: Mutex<Client<Compat<TcpStream>>>,
     default_db: Option<String>,
+    cfg: ConnectionConfig,
+    tunnel_port: Option<u16>,
+    pinned_sessions: Arc<RwLock<HashMap<String, Arc<Mutex<MssqlPinnedSession>>>>>,
 }
 
 impl MssqlDriver {
-    pub async fn connect(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> Result<Self> {
+    async fn open_client(
+        cfg: &ConnectionConfig,
+        tunnel_port: Option<u16>,
+    ) -> Result<(Client<Compat<TcpStream>>, Option<String>)> {
         let (host, port) = effective_host_port(cfg, tunnel_port);
         let default_db = cfg
             .database
@@ -61,10 +72,44 @@ impl MssqlDriver {
             .await
             .with_context(|| format!("SQL Server TDS 握手失败 {host}:{port}"))?;
 
+        Ok((client, default_db))
+    }
+
+    pub async fn connect(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> Result<Self> {
+        let (client, default_db) = Self::open_client(cfg, tunnel_port).await?;
         Ok(Self {
             client: Mutex::new(client),
             default_db,
+            cfg: cfg.clone(),
+            tunnel_port,
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    async fn get_or_create_pinned_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<MssqlPinnedSession>>> {
+        if let Some(existing) = self.pinned_sessions.read().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let (client, _) = Self::open_client(&self.cfg, self.tunnel_port)
+            .await
+            .context("建立 SQL Server 标签页会话连接失败")?;
+        let created = Arc::new(Mutex::new(MssqlPinnedSession {
+            client,
+            last_requested_db: None,
+        }));
+        let mut guard = self.pinned_sessions.write().await;
+        if let Some(existing) = guard.get(session_id).cloned() {
+            drop(guard);
+            if let Ok(mutex) = Arc::try_unwrap(created) {
+                let _ = mutex.into_inner().client.close().await;
+            }
+            return Ok(existing);
+        }
+        guard.insert(session_id.to_string(), created.clone());
+        Ok(created)
     }
 
     fn resolve_db<'a>(&'a self, database: Option<&'a str>) -> Option<&'a str> {
@@ -100,14 +145,29 @@ impl MssqlDriver {
         sql: &str,
         cancel: Option<QueryCancelContext>,
     ) -> Result<QueryResult> {
+        let mut c = self.client.lock().await;
+        self.execute_sql_on_client(&mut c, database, sql, cancel, true, true)
+            .await
+    }
+
+    async fn execute_sql_on_client(
+        &self,
+        c: &mut Client<Compat<TcpStream>>,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+        auto_rollback_on_err: bool,
+        switch_db: bool,
+    ) -> Result<QueryResult> {
         let start = Instant::now();
         let stmts = split_sql_statements(sql);
         if stmts.is_empty() {
             anyhow::bail!("SQL 语句为空");
         }
-        let mut c = self.client.lock().await;
-        if let Some(db) = self.resolve_db(database) {
-            let _ = Self::use_db(&mut c, db).await;
+        if switch_db {
+            if let Some(db) = self.resolve_db(database) {
+                let _ = Self::use_db(c, db).await;
+            }
         }
         let mut statement_results: Vec<StatementResult> = Vec::with_capacity(stmts.len());
         let mut total_affected = 0u64;
@@ -115,7 +175,9 @@ impl MssqlDriver {
         for (i, stmt) in stmts.iter().enumerate() {
             if let Some(ctx) = &cancel {
                 if ctx.cancelled.load(Ordering::SeqCst) {
-                    let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                    if auto_rollback_on_err {
+                        let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                    }
                     anyhow::bail!("查询已取消");
                 }
             }
@@ -164,7 +226,9 @@ impl MssqlDriver {
                     }
                 };
                 if let Err(e) = stream_res {
-                    let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                    if auto_rollback_on_err {
+                        let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                    }
                     return Err(e);
                 }
                 let stmt_ms = stmt_start.elapsed().as_millis() as u64;
@@ -189,7 +253,9 @@ impl MssqlDriver {
                 let done = match c.execute(stmt.as_str(), &[]).await {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                        if auto_rollback_on_err {
+                            let _ = c.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+                        }
                         return Err(e).with_context(|| {
                             format!("第 {} 条语句执行失败 ({})", i + 1, sql_preview_snippet(stmt))
                         });
@@ -1108,6 +1174,45 @@ impl SqlDatabaseDriver for MssqlDriver {
         self.execute_sql_inner(database, sql, cancel).await
     }
 
+    async fn execute_sql_in_session(
+        &self,
+        session_id: &str,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        let session_arc = self.get_or_create_pinned_session(session_id).await?;
+        let mut guard = session_arc.lock().await;
+
+        if guard.client.query("SELECT 1", &[]).await.is_err() {
+            let (new_client, _) = Self::open_client(&self.cfg, self.tunnel_port)
+                .await
+                .context("重新建立 SQL Server 标签页会话连接失败")?;
+            guard.client = new_client;
+            guard.last_requested_db = None;
+        }
+
+        let target_db = self.resolve_db(database).map(|s| s.to_string());
+        if let Some(db) = target_db.as_deref() {
+            if guard.last_requested_db.as_deref() != Some(db) {
+                Self::use_db(&mut guard.client, db).await?;
+                guard.last_requested_db = Some(db.to_string());
+            }
+        }
+
+        self.execute_sql_on_client(&mut guard.client, database, sql, cancel, false, false)
+            .await
+    }
+
+    async fn close_sql_session(&self, session_id: &str) {
+        let removed = self.pinned_sessions.write().await.remove(session_id);
+        if let Some(arc) = removed {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().client.close().await;
+            }
+        }
+    }
+
     async fn apply_ddl(&self, database: Option<&str>, ddl_sql: &str) -> Result<u64> {
         let stmts = split_sql_statements(ddl_sql);
         let is_db_ddl = stmts.iter().any(|stmt| {
@@ -1170,5 +1275,18 @@ impl SqlDatabaseDriver for MssqlDriver {
         })
     }
 
-    async fn close(&self) {}
+    async fn close(&self) {
+        let drained: Vec<_> = self
+            .pinned_sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for arc in drained {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().client.close().await;
+            }
+        }
+    }
 }

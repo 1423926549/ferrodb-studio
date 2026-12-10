@@ -19,17 +19,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 const MAX_INLINE_CLOB_BYTES: usize = 256 * 1024;
 
 pub struct OracleDriver {
     conn: Mutex<OracleConnection>,
     default_schema: String,
+    cfg: ConnectionConfig,
+    tunnel_port: Option<u16>,
+    pinned_sessions: Arc<RwLock<HashMap<String, Arc<Mutex<OracleConnection>>>>>,
 }
 
 impl OracleDriver {
-    pub async fn connect(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> Result<Self> {
+    async fn open_connection(
+        cfg: &ConnectionConfig,
+        tunnel_port: Option<u16>,
+    ) -> Result<OracleConnection> {
         let (host, port) = effective_host_port(cfg, tunnel_port);
         let target = cfg
             .database
@@ -55,9 +61,14 @@ impl OracleDriver {
                 .map_err(|e| anyhow::anyhow!("配置 Oracle TLS 失败: {e}"))?;
         }
 
-        let conn = OracleConnection::connect_with_config(config)
+        OracleConnection::connect_with_config(config)
             .await
-            .with_context(|| format!("连接 Oracle {host}:{port}/{target} 失败"))?;
+            .with_context(|| format!("连接 Oracle {host}:{port}/{target} 失败"))
+    }
+
+    pub async fn connect(cfg: &ConnectionConfig, tunnel_port: Option<u16>) -> Result<Self> {
+        let conn = Self::open_connection(cfg, tunnel_port).await?;
+        let user = cfg.username.as_deref().unwrap_or("");
 
         let user_res = conn
             .query("SELECT USER FROM DUAL", &[])
@@ -73,6 +84,199 @@ impl OracleDriver {
         Ok(Self {
             conn: Mutex::new(conn),
             default_schema,
+            cfg: cfg.clone(),
+            tunnel_port,
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    async fn get_or_create_pinned_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<OracleConnection>>> {
+        if let Some(existing) = self.pinned_sessions.read().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let conn = Self::open_connection(&self.cfg, self.tunnel_port)
+            .await
+            .context("建立 Oracle 标签页会话连接失败")?;
+        let created = Arc::new(Mutex::new(conn));
+        let mut guard = self.pinned_sessions.write().await;
+        if let Some(existing) = guard.get(session_id).cloned() {
+            drop(guard);
+            if let Ok(mutex) = Arc::try_unwrap(created) {
+                mutex.into_inner().mark_closed();
+            }
+            return Ok(existing);
+        }
+        guard.insert(session_id.to_string(), created.clone());
+        Ok(created)
+    }
+
+    async fn execute_sql_on_conn(
+        conn: &OracleConnection,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+        auto_commit_and_rollback: bool,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        let stmts = split_sql_statements(sql);
+        if stmts.is_empty() {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                total_count: None,
+                affected_rows: 0,
+                execution_ms: 0,
+                message: "未检测到可执行 SQL 语句".to_string(),
+                statement_results: Vec::new(),
+                has_more: false,
+                truncated: false,
+                page: None,
+                page_size: None,
+                paginated: false,
+            });
+        }
+
+        let max_rows = cancel.as_ref().and_then(|c| c.max_rows);
+        let empty_pks = HashSet::new();
+        let mut results = Vec::with_capacity(stmts.len());
+        let mut total_affected = 0u64;
+        let mut need_commit = false;
+
+        for (idx, raw_stmt) in stmts.iter().enumerate() {
+            if cancel.as_ref().map(|c| c.is_cancelled()).unwrap_or(false) {
+                if auto_commit_and_rollback && need_commit {
+                    let _ = conn.rollback().await;
+                }
+                anyhow::bail!("查询已取消");
+            }
+
+            let stmt_start = Instant::now();
+            let clean = strip_oracle_trailing_semicolon(raw_stmt);
+            if clean.is_empty() {
+                continue;
+            }
+            let expects_rows = statement_expects_result_set(DbDriver::Oracle, clean);
+
+            if expects_rows {
+                let res = conn.query(clean, &[]).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                let cols_info = res.columns.clone();
+                let columns = columns_to_meta(&cols_info, &empty_pks);
+                let mut rows = decode_oracle_rows(conn, &res).await;
+                let mut cursor_id = res.cursor_id;
+                let mut has_more = res.has_more_rows;
+                let mut truncated = false;
+
+                if let Some(cap) = max_rows {
+                    if rows.len() > cap {
+                        rows.truncate(cap);
+                        truncated = true;
+                    }
+                    while !truncated && has_more && cursor_id != 0 && rows.len() < cap {
+                        let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
+                        rows.extend(decode_oracle_rows(conn, &more).await);
+                        cursor_id = more.cursor_id;
+                        has_more = more.has_more_rows;
+                        if rows.len() > cap {
+                            rows.truncate(cap);
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    if rows.len() == cap && has_more {
+                        truncated = true;
+                    }
+                } else {
+                    while has_more && cursor_id != 0 {
+                        let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
+                        rows.extend(decode_oracle_rows(conn, &more).await);
+                        cursor_id = more.cursor_id;
+                        has_more = more.has_more_rows;
+                    }
+                }
+
+                let ms = stmt_start.elapsed().as_millis() as u64;
+                let row_cnt = rows.len();
+                results.push(StatementResult {
+                    index: idx,
+                    sql_preview: sql_preview_snippet(raw_stmt),
+                    columns,
+                    rows,
+                    affected_rows: 0,
+                    execution_ms: ms,
+                    message: format!(
+                        "返回 {row_cnt} 行{}（{ms}ms）",
+                        if truncated {
+                            format!("（已截断，仅显示前 {row_cnt} 行）")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    has_more: truncated,
+                    truncated,
+                });
+            } else {
+                match conn.execute(clean, &[]).await {
+                    Ok(res) => {
+                        total_affected += res.rows_affected;
+                        need_commit = true;
+                        let ms = stmt_start.elapsed().as_millis() as u64;
+                        results.push(StatementResult {
+                            index: idx,
+                            sql_preview: sql_preview_snippet(raw_stmt),
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            affected_rows: res.rows_affected,
+                            execution_ms: ms,
+                            message: format!("受影响 {} 行（{ms}ms）", res.rows_affected),
+                            has_more: false,
+                            truncated: false,
+                        });
+                    }
+                    Err(err) => {
+                        if auto_commit_and_rollback && need_commit {
+                            let _ = conn.rollback().await;
+                        }
+                        return Err(anyhow::anyhow!("{err}"));
+                    }
+                }
+            }
+        }
+
+        if auto_commit_and_rollback && need_commit {
+            conn.commit().await?;
+        }
+
+        let ms = start.elapsed().as_millis() as u64;
+        let primary = results
+            .iter()
+            .rev()
+            .find(|s| !s.columns.is_empty())
+            .or_else(|| results.last())
+            .cloned();
+        let (columns, rows, has_more, truncated) = if let Some(p) = primary {
+            (p.columns, p.rows, p.has_more, p.truncated)
+        } else {
+            (Vec::new(), Vec::new(), false, false)
+        };
+
+        Ok(QueryResult {
+            columns,
+            rows,
+            total_count: None,
+            affected_rows: total_affected,
+            execution_ms: ms,
+            message: format!(
+                "Oracle 执行完成 · 共 {} 条语句（耗时 {ms}ms）",
+                results.len()
+            ),
+            statement_results: results,
+            has_more,
+            truncated,
+            page: None,
+            page_size: None,
+            paginated: false,
         })
     }
 
@@ -945,177 +1149,59 @@ impl SqlDatabaseDriver for OracleDriver {
         sql: &str,
         cancel: Option<QueryCancelContext>,
     ) -> Result<QueryResult> {
-        let start = Instant::now();
-        let stmts = split_sql_statements(sql);
-        if stmts.is_empty() {
-            return Ok(QueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                total_count: None,
-                affected_rows: 0,
-                execution_ms: 0,
-                message: "未检测到可执行 SQL 语句".to_string(),
-                statement_results: Vec::new(),
-                has_more: false,
-                truncated: false,
-                page: None,
-                page_size: None,
-                paginated: false,
-            });
-        }
-
-        let cancel_in_exec = cancel.clone();
-        let max_rows = cancel.as_ref().and_then(|c| c.max_rows);
+        let cancel_wait = cancel.clone();
         let exec_fut = async {
             let conn = self.conn.lock().await;
-            let empty_pks = HashSet::new();
-            let mut results = Vec::with_capacity(stmts.len());
-            let mut total_affected = 0u64;
-            let mut need_commit = false;
-
-            for (idx, raw_stmt) in stmts.iter().enumerate() {
-                if cancel_in_exec.as_ref().map(|c| c.is_cancelled()).unwrap_or(false) {
-                    if need_commit {
-                        let _ = conn.rollback().await;
-                    }
-                    anyhow::bail!("查询已取消");
-                }
-
-                let stmt_start = Instant::now();
-                let clean = strip_oracle_trailing_semicolon(raw_stmt);
-                if clean.is_empty() {
-                    continue;
-                }
-                let expects_rows = statement_expects_result_set(DbDriver::Oracle, clean);
-
-                if expects_rows {
-                    let res = conn.query(clean, &[]).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let cols_info = res.columns.clone();
-                    let columns = columns_to_meta(&cols_info, &empty_pks);
-                    let mut rows = decode_oracle_rows(&conn, &res).await;
-                    let mut cursor_id = res.cursor_id;
-                    let mut has_more = res.has_more_rows;
-                    let mut truncated = false;
-
-                    if let Some(cap) = max_rows {
-                        if rows.len() > cap {
-                            rows.truncate(cap);
-                            truncated = true;
-                        }
-                        while !truncated && has_more && cursor_id != 0 && rows.len() < cap {
-                            let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
-                            rows.extend(decode_oracle_rows(&conn, &more).await);
-                            cursor_id = more.cursor_id;
-                            has_more = more.has_more_rows;
-                            if rows.len() > cap {
-                                rows.truncate(cap);
-                                truncated = true;
-                                break;
-                            }
-                        }
-                        if rows.len() == cap && has_more {
-                            truncated = true;
-                        }
-                    } else {
-                        while has_more && cursor_id != 0 {
-                            let more = conn.fetch_more(cursor_id, &cols_info, 500).await?;
-                            rows.extend(decode_oracle_rows(&conn, &more).await);
-                            cursor_id = more.cursor_id;
-                            has_more = more.has_more_rows;
-                        }
-                    }
-
-                    let ms = stmt_start.elapsed().as_millis() as u64;
-                    let row_cnt = rows.len();
-                    results.push(StatementResult {
-                        index: idx,
-                        sql_preview: sql_preview_snippet(raw_stmt),
-                        columns,
-                        rows,
-                        affected_rows: 0,
-                        execution_ms: ms,
-                        message: format!(
-                            "返回 {row_cnt} 行{}（{ms}ms）",
-                            if truncated {
-                                format!("（已截断，仅显示前 {row_cnt} 行）")
-                            } else {
-                                String::new()
-                            }
-                        ),
-                        has_more: truncated,
-                        truncated,
-                    });
-                } else {
-                    match conn.execute(clean, &[]).await {
-                        Ok(res) => {
-                            total_affected += res.rows_affected;
-                            need_commit = true;
-                            let ms = stmt_start.elapsed().as_millis() as u64;
-                            results.push(StatementResult {
-                                index: idx,
-                                sql_preview: sql_preview_snippet(raw_stmt),
-                                columns: Vec::new(),
-                                rows: Vec::new(),
-                                affected_rows: res.rows_affected,
-                                execution_ms: ms,
-                                message: format!("受影响 {} 行（{ms}ms）", res.rows_affected),
-                                has_more: false,
-                                truncated: false,
-                            });
-                        }
-                        Err(err) => {
-                            if need_commit {
-                                let _ = conn.rollback().await;
-                            }
-                            return Err(anyhow::anyhow!("{err}"));
-                        }
-                    }
-                }
-            }
-
-            if need_commit {
-                conn.commit().await?;
-            }
-
-            let ms = start.elapsed().as_millis() as u64;
-            let primary = results
-                .iter()
-                .rev()
-                .find(|s| !s.columns.is_empty())
-                .or_else(|| results.last())
-                .cloned();
-            let (columns, rows, has_more, truncated) = if let Some(p) = primary {
-                (p.columns, p.rows, p.has_more, p.truncated)
-            } else {
-                (Vec::new(), Vec::new(), false, false)
-            };
-
-            Ok(QueryResult {
-                columns,
-                rows,
-                total_count: None,
-                affected_rows: total_affected,
-                execution_ms: ms,
-                message: format!(
-                    "Oracle 执行完成 · 共 {} 条语句（耗时 {ms}ms）",
-                    results.len()
-                ),
-                statement_results: results,
-                has_more,
-                truncated,
-                page: None,
-                page_size: None,
-                paginated: false,
-            })
+            Self::execute_sql_on_conn(&conn, sql, cancel, true).await
         };
 
-        if let Some(ctx) = cancel {
+        if let Some(ctx) = cancel_wait {
             tokio::select! {
                 res = exec_fut => res,
                 _ = ctx.wait_cancelled() => anyhow::bail!("已停止等待 Oracle 查询结果"),
             }
         } else {
             exec_fut.await
+        }
+    }
+
+    async fn execute_sql_in_session(
+        &self,
+        session_id: &str,
+        _database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        let session_arc = self.get_or_create_pinned_session(session_id).await?;
+        let cancel_wait = cancel.clone();
+        let exec_fut = async {
+            let mut conn = session_arc.lock().await;
+            if conn.query("SELECT 1 FROM DUAL", &[]).await.is_err() {
+                let next_conn = Self::open_connection(&self.cfg, self.tunnel_port)
+                    .await
+                    .context("重新建立 Oracle 标签页会话连接失败")?;
+                let old_conn = std::mem::replace(&mut *conn, next_conn);
+                old_conn.mark_closed();
+            }
+            Self::execute_sql_on_conn(&conn, sql, cancel, false).await
+        };
+
+        if let Some(ctx) = cancel_wait {
+            tokio::select! {
+                res = exec_fut => res,
+                _ = ctx.wait_cancelled() => anyhow::bail!("已停止等待 Oracle 查询结果"),
+            }
+        } else {
+            exec_fut.await
+        }
+    }
+
+    async fn close_sql_session(&self, session_id: &str) {
+        let removed = self.pinned_sessions.write().await.remove(session_id);
+        if let Some(arc) = removed {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                mutex.into_inner().mark_closed();
+            }
         }
     }
 
@@ -1171,6 +1257,18 @@ impl SqlDatabaseDriver for OracleDriver {
     }
 
     async fn close(&self) {
+        let drained: Vec<_> = self
+            .pinned_sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for arc in drained {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                mutex.into_inner().mark_closed();
+            }
+        }
         let conn = self.conn.lock().await;
         conn.mark_closed();
     }

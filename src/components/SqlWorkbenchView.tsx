@@ -713,6 +713,14 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
     refreshHistory();
   }, [refreshHistory]);
 
+  useEffect(() => {
+    const connId = conn.id;
+    const sessionId = tabId;
+    return () => {
+      void api.closeQuerySession(connId, sessionId).catch(() => {});
+    };
+  }, [conn.id, tabId]);
+
   const runSql = useCallback(
     async (
       mode: 'cursor' | 'all' | 'explain' = 'all',
@@ -758,6 +766,7 @@ export const SqlWorkbenchView: React.FC<SqlWorkbenchViewProps> = ({
           connectionId: conn.id,
           database,
           sql: queryToRun,
+          sessionId: tabId,
           queryId,
           page: targetPage,
           pageSize: effectivePageSize,

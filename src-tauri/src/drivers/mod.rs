@@ -147,6 +147,16 @@ pub trait SqlDatabaseDriver: Send + Sync {
     ) -> Result<QueryResult> {
         self.execute_sql(database, sql).await
     }
+    async fn execute_sql_in_session(
+        &self,
+        _session_id: &str,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        self.execute_sql_cancellable(database, sql, cancel).await
+    }
+    async fn close_sql_session(&self, _session_id: &str) {}
     async fn apply_ddl(&self, database: Option<&str>, ddl_sql: &str) -> Result<u64>;
     async fn close(&self);
 }

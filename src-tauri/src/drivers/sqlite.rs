@@ -13,16 +13,20 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Either, Executor, Row, TypeInfo, ValueRef};
-use std::collections::HashSet;
+use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 
 pub struct SqliteDriver {
     pool: SqlitePool,
+    connect_opts: SqliteConnectOptions,
+    is_memory: bool,
+    pinned_sessions: Arc<RwLock<HashMap<String, Arc<Mutex<SqliteConnection>>>>>,
 }
 
 impl SqliteDriver {
@@ -57,7 +61,8 @@ impl SqliteDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("SQLite 连接需要指定数据库文件路径")?;
-        let opts = if path == ":memory:" {
+        let is_memory = path == ":memory:";
+        let opts = if is_memory {
             SqliteConnectOptions::from_str("sqlite::memory:")?
         } else {
             let p = Path::new(path);
@@ -72,13 +77,42 @@ impl SqliteDriver {
             SqliteConnectOptions::new()
                 .filename(p)
                 .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
         };
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await
             .with_context(|| format!("打开 SQLite 数据库失败: {path}"))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            connect_opts: opts,
+            is_memory,
+            pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    async fn get_or_create_pinned_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<SqliteConnection>>> {
+        if let Some(existing) = self.pinned_sessions.read().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let conn = SqliteConnection::connect_with(&self.connect_opts)
+            .await
+            .context("建立 SQLite 标签页会话连接失败")?;
+        let created = Arc::new(Mutex::new(conn));
+        let mut guard = self.pinned_sessions.write().await;
+        if let Some(existing) = guard.get(session_id).cloned() {
+            drop(guard);
+            if let Ok(mutex) = Arc::try_unwrap(created) {
+                let _ = mutex.into_inner().close().await;
+            }
+            return Ok(existing);
+        }
+        guard.insert(session_id.to_string(), created.clone());
+        Ok(created)
     }
 }
 
@@ -488,6 +522,42 @@ impl SqlDatabaseDriver for SqliteDriver {
             .map_err(|e| anyhow::anyhow!("SQL 执行任务异常中断: {e}"))?
     }
 
+    async fn execute_sql_in_session(
+        &self,
+        session_id: &str,
+        database: Option<&str>,
+        sql: &str,
+        cancel: Option<QueryCancelContext>,
+    ) -> Result<QueryResult> {
+        if self.is_memory {
+            return self.execute_sql_cancellable(database, sql, cancel).await;
+        }
+        let start = Instant::now();
+        let stmts = split_sql_statements(sql);
+        if stmts.is_empty() {
+            anyhow::bail!("SQL 语句为空");
+        }
+        let session_arc = self.get_or_create_pinned_session(session_id).await?;
+        let mut conn = session_arc.lock().await;
+        let (statement_results, total_affected) =
+            run_sqlite_script(&mut conn, &stmts, cancel.as_ref()).await?;
+        let elapsed = start.elapsed().as_millis() as u64;
+        Ok(build_sqlite_query_result(
+            statement_results,
+            total_affected,
+            elapsed,
+        ))
+    }
+
+    async fn close_sql_session(&self, session_id: &str) {
+        let removed = self.pinned_sessions.write().await.remove(session_id);
+        if let Some(arc) = removed {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().close().await;
+            }
+        }
+    }
+
     async fn apply_ddl(&self, _database: Option<&str>, ddl_sql: &str) -> Result<u64> {
         let pool = self.pool.clone();
         let ddl_owned = ddl_sql.to_string();
@@ -541,6 +611,18 @@ impl SqlDatabaseDriver for SqliteDriver {
     }
 
     async fn close(&self) {
+        let drained: Vec<_> = self
+            .pinned_sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for arc in drained {
+            if let Ok(mutex) = Arc::try_unwrap(arc) {
+                let _ = mutex.into_inner().close().await;
+            }
+        }
         self.pool.close().await;
     }
 }
@@ -672,6 +754,18 @@ async fn execute_sqlite_sql_inner(
         };
 
     let elapsed = start.elapsed().as_millis() as u64;
+    Ok(build_sqlite_query_result(
+        statement_results,
+        total_affected,
+        elapsed,
+    ))
+}
+
+fn build_sqlite_query_result(
+    statement_results: Vec<StatementResult>,
+    total_affected: u64,
+    elapsed: u64,
+) -> QueryResult {
     let primary = statement_results
         .iter()
         .rev()
@@ -688,7 +782,7 @@ async fn execute_sqlite_sql_inner(
         } else {
             p.message
         };
-        Ok(QueryResult {
+        QueryResult {
             columns: p.columns,
             rows: p.rows,
             total_count: None,
@@ -701,9 +795,9 @@ async fn execute_sqlite_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     } else {
-        Ok(QueryResult {
+        QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             total_count: None,
@@ -716,6 +810,6 @@ async fn execute_sqlite_sql_inner(
             page: None,
             page_size: None,
             paginated: false,
-        })
+        }
     }
 }

@@ -1666,3 +1666,97 @@ async fn copies_sqlite_table_structure_and_data() {
     dst_drv.close().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn pinned_sqlite_query_sessions_preserve_transactions_and_temp_tables() {
+    let tmp_dir = std::env::temp_dir().join(format!("ferrodb-session-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("sess.db");
+    SqliteDriver::create_database_file(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+
+    let cfg = ConnectionConfig {
+        id: "sess".to_string(),
+        name: "sess".to_string(),
+        group: "Test".to_string(),
+        driver: DbDriver::Sqlite,
+        env: EnvKind::Dev,
+        host: None,
+        port: None,
+        database: None,
+        username: None,
+        password: None,
+        file_path: Some(db_path.to_string_lossy().to_string()),
+        use_tls: false,
+        ssh: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let drv = SqliteDriver::connect(&cfg).await.unwrap();
+    drv.apply_ddl(
+        None,
+        "CREATE TABLE \"accounts\" (\"id\" INTEGER PRIMARY KEY, \"balance\" INTEGER NOT NULL);",
+    )
+    .await
+    .unwrap();
+
+    drv.execute_sql_in_session("tab-1", None, "BEGIN;", None)
+        .await
+        .unwrap();
+    drv.execute_sql_in_session("tab-1", None, "INSERT INTO \"accounts\" VALUES (1, 100);", None)
+        .await
+        .unwrap();
+
+    let tab1_before_commit = drv
+        .execute_sql_in_session("tab-1", None, "SELECT COUNT(*) FROM \"accounts\";", None)
+        .await
+        .unwrap();
+    assert_eq!(tab1_before_commit.rows[0][0], json!(1));
+
+    let tab2_before_commit = drv
+        .execute_sql_in_session("tab-2", None, "SELECT COUNT(*) FROM \"accounts\";", None)
+        .await
+        .unwrap();
+    assert_eq!(tab2_before_commit.rows[0][0], json!(0));
+
+    let err_res = drv
+        .execute_sql_in_session("tab-1", None, "SELECT * FROM \"missing_tbl_xyz\";", None)
+        .await;
+    assert!(err_res.is_err());
+
+    drv.execute_sql_in_session("tab-1", None, "COMMIT;", None)
+        .await
+        .unwrap();
+
+    let tab2_after_commit = drv
+        .execute_sql_in_session("tab-2", None, "SELECT COUNT(*) FROM \"accounts\";", None)
+        .await
+        .unwrap();
+    assert_eq!(tab2_after_commit.rows[0][0], json!(1));
+
+    drv.execute_sql_in_session("tab-1", None, "CREATE TEMP TABLE \"t_scratch\" (\"v\" TEXT);", None)
+        .await
+        .unwrap();
+    drv.execute_sql_in_session("tab-1", None, "INSERT INTO \"t_scratch\" VALUES ('ok');", None)
+        .await
+        .unwrap();
+    let temp_ok = drv
+        .execute_sql_in_session("tab-1", None, "SELECT \"v\" FROM \"t_scratch\";", None)
+        .await
+        .unwrap();
+    assert_eq!(temp_ok.rows[0][0], json!("ok"));
+
+    assert!(drv
+        .execute_sql_in_session("tab-2", None, "SELECT \"v\" FROM \"t_scratch\";", None)
+        .await
+        .is_err());
+
+    drv.close_sql_session("tab-1").await;
+    assert!(drv
+        .execute_sql_in_session("tab-1", None, "SELECT \"v\" FROM \"t_scratch\";", None)
+        .await
+        .is_err());
+
+    drv.close().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

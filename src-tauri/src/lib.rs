@@ -172,6 +172,7 @@ pub fn run() {
             commands::apply_table_mutations,
             commands::execute_sql,
             commands::cancel_query,
+            commands::close_query_session,
             commands::get_query_history,
             commands::clear_query_history,
             commands::generate_ddl_preview,

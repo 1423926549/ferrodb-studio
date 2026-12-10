@@ -275,6 +275,8 @@ pub struct ExecuteSqlRequest {
     pub database: Option<String>,
     pub sql: String,
     #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
     pub query_id: Option<String>,
     #[serde(default)]
     pub page: Option<u32>,
